@@ -105,11 +105,10 @@ u32 layerCount(const TextureDesc& desc)
 // Buffers
 // ---------------------------------------------------------------------------------------------
 
-BufferHandle Device::createBuffer(const BufferDesc& desc, const void* initialData)
-{
-    Impl& d = *m_impl;
-    EMBER_VERIFY(desc.size > 0);
+namespace {
 
+VkBufferCreateInfo makeBufferInfo(const Device::Impl& d, const BufferDesc& desc, bool withTransferDst)
+{
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     if (has(desc.usage, BufferUsage::Index)) {
         usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
@@ -120,14 +119,25 @@ BufferHandle Device::createBuffer(const BufferDesc& desc, const void* initialDat
     if (has(desc.usage, BufferUsage::TransferSrc)) {
         usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     }
-    const bool needsStaging = initialData && desc.memory == MemoryType::GpuOnly;
-    if (has(desc.usage, BufferUsage::TransferDst) || needsStaging) {
+    if (has(desc.usage, BufferUsage::TransferDst) || withTransferDst) {
         usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     }
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = desc.size;
+    info.usage = usage;
+    d.setSharing(info);
+    return info;
+}
 
-    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bufferInfo.size = desc.size;
-    bufferInfo.usage = usage;
+} // namespace
+
+BufferHandle Device::createBuffer(const BufferDesc& desc, const void* initialData)
+{
+    Impl& d = *m_impl;
+    EMBER_VERIFY(desc.size > 0);
+
+    const bool needsStaging = initialData && desc.memory == MemoryType::GpuOnly;
+    const VkBufferCreateInfo bufferInfo = makeBufferInfo(d, desc, needsStaging);
 
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -175,6 +185,26 @@ BufferHandle Device::createBuffer(const BufferDesc& desc, const void* initialDat
     return handle;
 }
 
+BufferHandle Device::createPlacedBuffer(const BufferDesc& desc, HeapHandle heapHandle, u64 offset)
+{
+    Impl& d = *m_impl;
+    EMBER_VERIFY(desc.size > 0 && desc.memory == MemoryType::GpuOnly);
+    const VulkanHeap* heap = d.heaps.get(heapHandle);
+    EMBER_VERIFY(heap != nullptr && offset + desc.size <= heap->size);
+
+    const VkBufferCreateInfo bufferInfo = makeBufferInfo(d, desc, false);
+    VulkanBuffer buffer;
+    buffer.desc = desc;
+    buffer.allocation = heap->allocation;
+    buffer.ownsMemory = false;
+    EMBER_VK_CHECK(vmaCreateAliasingBuffer2(d.allocator, heap->allocation, offset, &bufferInfo, &buffer.buffer));
+    VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    addressInfo.buffer = buffer.buffer;
+    buffer.address = vkGetBufferDeviceAddress(d.device, &addressInfo);
+    d.setDebugName(VK_OBJECT_TYPE_BUFFER, reinterpret_cast<u64>(buffer.buffer), desc.debugName);
+    return d.buffers.emplace(std::move(buffer));
+}
+
 void Device::destroyBuffer(BufferHandle handle)
 {
     Impl& d = *m_impl;
@@ -183,9 +213,15 @@ void Device::destroyBuffer(BufferHandle handle)
         return;
     }
     const VkBuffer vkBuffer = buffer->buffer;
-    const VmaAllocation allocation = buffer->allocation;
+    const VmaAllocation allocation = buffer->ownsMemory ? buffer->allocation : VK_NULL_HANDLE;
     d.buffers.remove(handle);
-    d.deferDelete([&d, vkBuffer, allocation] { vmaDestroyBuffer(d.allocator, vkBuffer, allocation); });
+    d.deferDelete([&d, vkBuffer, allocation] {
+        if (allocation) {
+            vmaDestroyBuffer(d.allocator, vkBuffer, allocation);
+        } else {
+            vkDestroyBuffer(d.device, vkBuffer, nullptr); // placed: the heap keeps the memory
+        }
+    });
 }
 
 void* Device::mappedData(BufferHandle handle)
@@ -207,14 +243,10 @@ u64 Device::bufferSize(BufferHandle handle) const
 // Textures
 // ---------------------------------------------------------------------------------------------
 
-TextureHandle Device::createTexture(const TextureDesc& desc)
-{
-    Impl& d = *m_impl;
-    EMBER_VERIFY(desc.width > 0 && desc.height > 0 && desc.mipLevels > 0);
-    const bool depth = isDepthFormat(desc.format);
-    const bool cube = desc.type == TextureType::TextureCube;
-    const u32 layers = layerCount(desc);
+namespace {
 
+VkImageCreateInfo makeImageInfo(const Device::Impl& d, const TextureDesc& desc)
+{
     VkImageUsageFlags usage = 0;
     if (has(desc.usage, TextureUsage::Sampled)) {
         usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -235,28 +267,28 @@ TextureHandle Device::createTexture(const TextureDesc& desc)
         usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 
-    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    imageInfo.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
-    imageInfo.imageType = VK_IMAGE_TYPE_2D;
-    imageInfo.format = toVk(desc.format);
-    imageInfo.extent = {desc.width, desc.height, 1};
-    imageInfo.mipLevels = desc.mipLevels;
-    imageInfo.arrayLayers = layers;
-    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imageInfo.usage = usage;
-    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.flags = desc.type == TextureType::TextureCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = toVk(desc.format);
+    info.extent = {desc.width, desc.height, 1};
+    info.mipLevels = desc.mipLevels;
+    info.arrayLayers = layerCount(desc);
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    d.setSharing(info);
+    return info;
+}
 
-    VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (has(desc.usage, TextureUsage::ColorAttachment) || has(desc.usage, TextureUsage::DepthAttachment)) {
-        allocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // render targets get their own memory
-    }
-
-    VulkanTexture texture;
-    texture.desc = desc;
-    texture.aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    EMBER_VK_CHECK(vmaCreateImage(d.allocator, &imageInfo, &allocInfo, &texture.image, &texture.allocation, nullptr));
+// Views and bindless slots for a texture whose VkImage exists.
+void finishTexture(Device::Impl& d, VulkanTexture& texture, const VkImageCreateInfo& imageInfo)
+{
+    const TextureDesc& desc = texture.desc;
+    const bool cube = desc.type == TextureType::TextureCube;
+    const u32 layers = layerCount(desc);
+    texture.aspect = isDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     d.setDebugName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<u64>(texture.image), desc.debugName);
 
     VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -303,7 +335,43 @@ TextureHandle Device::createTexture(const TextureDesc& desc)
             vkUpdateDescriptorSets(d.device, 1, &write, 0, nullptr);
         }
     }
+}
 
+} // namespace
+
+TextureHandle Device::createTexture(const TextureDesc& desc)
+{
+    Impl& d = *m_impl;
+    EMBER_VERIFY(desc.width > 0 && desc.height > 0 && desc.mipLevels > 0);
+    const VkImageCreateInfo imageInfo = makeImageInfo(d, desc);
+
+    VmaAllocationCreateInfo allocInfo{};
+    allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (has(desc.usage, TextureUsage::ColorAttachment) || has(desc.usage, TextureUsage::DepthAttachment)) {
+        allocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // render targets get their own memory
+    }
+
+    VulkanTexture texture;
+    texture.desc = desc;
+    EMBER_VK_CHECK(vmaCreateImage(d.allocator, &imageInfo, &allocInfo, &texture.image, &texture.allocation, nullptr));
+    finishTexture(d, texture, imageInfo);
+    return d.textures.emplace(std::move(texture));
+}
+
+TextureHandle Device::createPlacedTexture(const TextureDesc& desc, HeapHandle heapHandle, u64 offset)
+{
+    Impl& d = *m_impl;
+    EMBER_VERIFY(desc.width > 0 && desc.height > 0 && desc.mipLevels > 0);
+    const VulkanHeap* heap = d.heaps.get(heapHandle);
+    EMBER_VERIFY(heap != nullptr);
+    const VkImageCreateInfo imageInfo = makeImageInfo(d, desc);
+
+    VulkanTexture texture;
+    texture.desc = desc;
+    texture.allocation = heap->allocation;
+    texture.ownsMemory = false;
+    EMBER_VK_CHECK(vmaCreateAliasingImage2(d.allocator, heap->allocation, offset, &imageInfo, &texture.image));
+    finishTexture(d, texture, imageInfo);
     return d.textures.emplace(std::move(texture));
 }
 
@@ -313,7 +381,11 @@ void Device::Impl::destroyTextureNow(VulkanTexture& t)
         vkDestroyImageView(device, view, nullptr);
     }
     vkDestroyImageView(device, t.view, nullptr);
-    vmaDestroyImage(allocator, t.image, t.allocation);
+    if (t.ownsMemory) {
+        vmaDestroyImage(allocator, t.image, t.allocation);
+    } else {
+        vkDestroyImage(device, t.image, nullptr); // placed: the heap keeps the memory
+    }
     if (t.sampledIndex != kInvalidIndex) {
         sampledIndices.release(t.sampledIndex);
     }
@@ -326,8 +398,8 @@ void Device::destroyTexture(TextureHandle handle)
 {
     Impl& d = *m_impl;
     VulkanTexture* texture = d.textures.get(handle);
-    if (!texture || !texture->allocation) {
-        return; // unknown, or a swapchain image
+    if (!texture || texture->swapchainImage) {
+        return; // unknown, or owned by the swapchain
     }
     // Bindless indices are only recycled after the GPU is done, so no in-flight frame can see a reused slot.
     d.deferDelete([&d, t = std::move(*texture)]() mutable { d.destroyTextureNow(t); });
@@ -385,6 +457,7 @@ void Device::generateMips(TextureHandle handle)
 
     immediateSubmit([&](CommandList& cmd) {
         cmd.barrier(handle, ResourceState::TransferDst); // whole image in TRANSFER_DST
+        cmd.m_impl->flushBarriers();
         VkCommandBuffer vk = cmd.m_impl->cmd;
 
         auto mipBarrier = [&](u32 mip, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 dstStage,
@@ -430,6 +503,155 @@ void Device::generateMips(TextureHandle handle)
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     });
     d.texture(handle).state = ResourceState::ShaderRead;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memory heaps and placed resources
+// ---------------------------------------------------------------------------------------------
+
+MemoryRequirements Device::memoryRequirements(const TextureDesc& desc) const
+{
+    const VkImageCreateInfo imageInfo = makeImageInfo(*m_impl, desc);
+    VkDeviceImageMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS};
+    query.pCreateInfo = &imageInfo;
+    VkMemoryRequirements2 result{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    vkGetDeviceImageMemoryRequirements(m_impl->device, &query, &result); // Vulkan 1.3 (maintenance4)
+    const VkMemoryRequirements& r = result.memoryRequirements;
+    // Linear (buffer) and optimal (image) resources sharing a heap must keep this distance apart.
+    const u64 granularity = m_impl->gpuProperties.limits.bufferImageGranularity;
+    return {r.size, std::max<u64>(r.alignment, granularity), r.memoryTypeBits};
+}
+
+MemoryRequirements Device::memoryRequirements(const BufferDesc& desc) const
+{
+    const VkBufferCreateInfo bufferInfo = makeBufferInfo(*m_impl, desc, false);
+    VkDeviceBufferMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
+    query.pCreateInfo = &bufferInfo;
+    VkMemoryRequirements2 result{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    vkGetDeviceBufferMemoryRequirements(m_impl->device, &query, &result);
+    const VkMemoryRequirements& r = result.memoryRequirements;
+    const u64 granularity = m_impl->gpuProperties.limits.bufferImageGranularity;
+    return {r.size, std::max<u64>(r.alignment, granularity), r.memoryTypeBits};
+}
+
+HeapHandle Device::createHeap(u64 size, u32 memoryTypeBits, const char* debugName)
+{
+    Impl& d = *m_impl;
+    EMBER_VERIFY(size > 0 && memoryTypeBits != 0);
+    VkMemoryRequirements requirements{};
+    requirements.size = size;
+    requirements.alignment = 64 * 1024;
+    requirements.memoryTypeBits = memoryTypeBits;
+
+    VmaAllocationCreateInfo allocInfo{};
+    allocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+    VulkanHeap heap;
+    heap.size = size;
+    EMBER_VK_CHECK(vmaAllocateMemory(d.allocator, &requirements, &allocInfo, &heap.allocation, nullptr));
+    if (debugName) {
+        vmaSetAllocationName(d.allocator, heap.allocation, debugName);
+    }
+    return d.heaps.emplace(heap);
+}
+
+void Device::destroyHeap(HeapHandle handle)
+{
+    Impl& d = *m_impl;
+    VulkanHeap* heap = d.heaps.get(handle);
+    if (!heap) {
+        return;
+    }
+    const VmaAllocation allocation = heap->allocation;
+    d.heaps.remove(handle);
+    // Deferred like everything else: in-flight frames may still use resources placed in it.
+    d.deferDelete([&d, allocation] { vmaFreeMemory(d.allocator, allocation); });
+}
+
+void Device::Impl::recycleTransfers()
+{
+    const u64 done = completedValue(QueueType::Transfer);
+    auto it = pendingTransfers.begin();
+    while (it != pendingTransfers.end()) {
+        if (it->value <= done) {
+            vkFreeCommandBuffers(device, transferPool, 1, &it->cmd);
+            it = pendingTransfers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+SyncPoint Device::uploadAsync(std::span<const BufferUpload> bufferUploads, std::span<const TextureUpload> textureUploads)
+{
+    EMBER_PROFILE_FUNCTION();
+    Impl& d = *m_impl;
+    d.recycleTransfers();
+
+    // Everything goes through one staging buffer. Copy offsets are kept 16-byte aligned
+    // (texel copies need multiples of the texel size; 16 covers every format we have).
+    auto align = [](u64 v) { return (v + 15) & ~u64(15); };
+    u64 stagingSize = 0;
+    for (const BufferUpload& u : bufferUploads) {
+        stagingSize = align(stagingSize) + u.size;
+    }
+    for (const TextureUpload& u : textureUploads) {
+        stagingSize = align(stagingSize) + u.size;
+    }
+    if (stagingSize == 0) {
+        return {};
+    }
+    const BufferHandle staging = createBuffer(
+        {.size = stagingSize, .usage = BufferUsage::TransferSrc, .memory = MemoryType::Upload, .debugName = "Upload staging"});
+    u8* mapped = static_cast<u8*>(d.buffer(staging).mapped);
+
+    VkCommandBufferAllocateInfo allocInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocInfo.commandPool = d.transferPool;
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+    VkCommandBuffer vk = VK_NULL_HANDLE;
+    EMBER_VK_CHECK(vkAllocateCommandBuffers(d.device, &allocInfo, &vk));
+    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    EMBER_VK_CHECK(vkBeginCommandBuffer(vk, &beginInfo));
+
+    CommandList::Impl listImpl;
+    listImpl.device = &d;
+    listImpl.cmd = vk;
+    listImpl.queue = QueueType::Transfer;
+    CommandList cmd;
+    cmd.m_impl = &listImpl;
+
+    u64 offset = 0;
+    for (const BufferUpload& u : bufferUploads) {
+        offset = align(offset);
+        std::memcpy(mapped + offset, u.data, u.size);
+        cmd.copyBuffer(staging, offset, u.buffer, u.offset, u.size);
+        offset += u.size;
+    }
+    // Textures: all of them to TransferDst in one barrier batch, copy, then all to ShaderRead.
+    for (const TextureUpload& u : textureUploads) {
+        cmd.barrier(u.texture, ResourceState::TransferDst);
+    }
+    for (const TextureUpload& u : textureUploads) {
+        offset = align(offset);
+        std::memcpy(mapped + offset, u.data, u.size);
+        cmd.copyBufferToTexture(staging, offset, u.texture, u.mip, u.layer);
+        offset += u.size;
+    }
+    for (const TextureUpload& u : textureUploads) {
+        // On the transfer queue only the layout change happens here; readers on other queues
+        // wait for the returned SyncPoint.
+        cmd.barrier(u.texture, ResourceState::ShaderRead);
+    }
+    listImpl.flushBarriers();
+    EMBER_VK_CHECK(vkEndCommandBuffer(vk));
+
+    const SyncPoint done = d.submitCommandBuffer(QueueType::Transfer, vk, {});
+    d.pendingTransfers.push_back({vk, done.value});
+    destroyBuffer(staging); // freed once this transfer finishes (deferDelete records its value)
+    return done;
 }
 
 // ---------------------------------------------------------------------------------------------

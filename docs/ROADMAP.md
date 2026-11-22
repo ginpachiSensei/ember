@@ -28,13 +28,14 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 
 ## Phase 3: Modern RHI
 - [x] Bindless descriptors (done early in phase 1: it's the RHI's only binding model)
-- [ ] Render graph (barriers, transient aliasing)
-- [ ] Async compute + transfer queues
+- [x] Render graph (culling, barriers, transient aliasing, Graphviz export)
+- [x] Async compute (IBL bake) + transfer queues (async model uploads); timeline semaphores
 
 ## Phase 4: Lighting at scale
-- [ ] Clustered forward+ lighting
-- [ ] Cascaded shadow maps
-- [ ] TAA, bloom, SSAO, auto-exposure
+- [x] Clustered forward+ lighting (point + spot lights, 16x9x24 clusters, culled on async compute)
+- [x] Cascaded shadow maps (4 cascades in one atlas, stable fitting, dithered blending, per-cascade culling)
+- [x] Depth prepass, camera frustum culling, motion vectors
+- [x] TAA, bloom, SSAO (async compute), histogram auto-exposure
 
 ## Phase 5: GPU-driven rendering (base for Nanite)
 - [ ] Meshlets (meshoptimizer)

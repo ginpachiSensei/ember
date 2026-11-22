@@ -1,5 +1,6 @@
 add_library(ember_render STATIC
     src/Renderer.cpp
+    src/RenderGraph.cpp
     src/ShaderLibrary.cpp
     src/ShaderLibrary.h
     src/GpuTypes.h
@@ -19,3 +20,10 @@ target_compile_definitions(ember_render PRIVATE
     EMBER_SLANG_FLAGS="${slang_flags}"
 )
 ember_configure_target(ember_render "engine")
+
+if(EMBER_BUILD_TESTS)
+    add_executable(ember_render_tests ../core/tests/TestMain.cpp tests/RenderGraphTests.cpp)
+    target_link_libraries(ember_render_tests PRIVATE ember::render doctest::doctest)
+    ember_configure_target(ember_render_tests "tests")
+    add_test(NAME ember_render_tests COMMAND ember_render_tests)
+endif()

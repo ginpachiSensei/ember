@@ -112,6 +112,12 @@ asset::Model makeTestShapes()
     model.instances.push_back({glm::rotate(glm::translate(mat4(1.0f), vec3(-3.0f, 0.75f, 0.8f)), 0.6f, vec3(0, 1, 0)) *
                                    glm::scale(mat4(1.0f), vec3(0.6f, 1.5f, 0.6f)),
                                cube});
+    // Pillars receding into the distance: something for the far shadow cascades to show.
+    for (int i = 0; i < 8; ++i) {
+        const vec3 position(i % 2 == 0 ? -6.0f : 6.0f, 1.5f, -4.0f - static_cast<f32>(i / 2) * 7.0f);
+        model.instances.push_back(
+            {glm::translate(mat4(1.0f), position) * glm::scale(mat4(1.0f), vec3(0.6f, 3.0f, 0.6f)), cube});
+    }
     return model;
 }
 
@@ -156,18 +162,26 @@ void syncModels(App& app)
         if (mesh.model == kTestSceneModel) {
             continue;
         }
-        // New data (first load or hot reload): upload it, replacing the old GPU copy.
+        // New data (first load or hot reload): upload it on the transfer queue. The old copy keeps
+        // drawing until the new one is on the GPU; destroying it is deferred past in-flight frames.
         const u32 version = app.assets->version(mesh.model);
-        if (version != loaded.version && app.assets->state(mesh.model) == asset::AssetState::Ready) {
-            app.device->waitIdle(); // the old copy may still be in use by in-flight frames
+        const u32 wanted = loaded.pending.isValid() ? loaded.pendingVersion : loaded.version;
+        if (version != wanted && app.assets->state(mesh.model) == asset::AssetState::Ready) {
+            app.renderer->destroyModel(loaded.pending);
+            loaded.pending = app.renderer->uploadModel(*app.assets->model(mesh.model));
+            loaded.pendingVersion = version;
+        }
+        if (loaded.pending.isValid() && app.renderer->isModelReady(loaded.pending)) {
             app.renderer->destroyModel(loaded.handle);
-            loaded.handle = app.renderer->uploadModel(*app.assets->model(mesh.model));
-            loaded.version = version;
+            loaded.handle = loaded.pending;
+            loaded.version = loaded.pendingVersion;
+            loaded.pending = {};
         }
     }
     for (auto it = app.models.begin(); it != app.models.end();) {
         if (!it->second.usedThisFrame) {
             app.renderer->destroyModel(it->second.handle);
+            app.renderer->destroyModel(it->second.pending);
             app.assets->release(it->first);
             it = app.models.erase(it);
         } else {
@@ -203,8 +217,31 @@ void extractRenderScene(App& app)
     for (auto [entity, mesh, world] : registry.view<scene::MeshRenderer, scene::WorldTransform>().each()) {
         const auto it = app.models.find(mesh.model);
         if (it != app.models.end() && it->second.handle.isValid()) {
-            out.instances.push_back({it->second.handle, world.matrix});
+            // The entity id lets the renderer find last frame's transform (motion vectors for TAA).
+            out.instances.push_back({it->second.handle, world.matrix, static_cast<u64>(entt::to_integral(entity)) + 1});
         }
+    }
+    out.lights.clear();
+    for (auto [entity, light, world] : registry.view<scene::PointLight, scene::WorldTransform>().each()) {
+        render::LocalLight l;
+        l.type = render::LightType::Point;
+        l.position = vec3(world.matrix[3]);
+        l.color = light.color;
+        l.intensity = light.intensity;
+        l.range = light.range;
+        out.lights.push_back(l);
+    }
+    for (auto [entity, light, world] : registry.view<scene::SpotLight, scene::WorldTransform>().each()) {
+        render::LocalLight l;
+        l.type = render::LightType::Spot;
+        l.position = vec3(world.matrix[3]);
+        l.direction = -glm::normalize(vec3(world.matrix[2])); // shines along -Z
+        l.color = light.color;
+        l.intensity = light.intensity;
+        l.range = light.range;
+        l.innerAngle = glm::radians(light.innerAngle);
+        l.outerAngle = glm::radians(light.outerAngle);
+        out.lights.push_back(l);
     }
     const auto lights = registry.view<scene::DirectionalLight, scene::WorldTransform>();
     if (lights.begin() != lights.end()) { // one sun: the first light found
@@ -274,6 +311,26 @@ void buildDefaultScene(App& app)
     } else {
         EMBER_LOG_WARN("Helmet not cooked. Run tools/fetch-sample-content.ps1, then rebuild.");
     }
+
+    // A slowly orbiting ring of colored point lights (clustered lighting), and a spotlight.
+    const scene::Entity ring = scene.create("Light ring");
+    scene.registry().get<scene::Transform>(ring).position = vec3(0.0f, 0.4f, 0.0f);
+    scene.registry().emplace<scene::Spin>(ring, scene::Spin{vec3(0, 1, 0), -0.3f});
+    const vec3 colors[] = {{1.0f, 0.35f, 0.2f}, {0.2f, 0.6f, 1.0f}, {0.3f, 1.0f, 0.4f}, {1.0f, 0.8f, 0.3f},
+                           {0.8f, 0.3f, 1.0f}, {0.2f, 1.0f, 0.9f}};
+    constexpr int kRingLights = 12;
+    for (int i = 0; i < kRingLights; ++i) {
+        const f32 angle = static_cast<f32>(i) / kRingLights * glm::two_pi<f32>();
+        const scene::Entity light = scene.create("Point light", ring);
+        scene.registry().get<scene::Transform>(light).position = vec3(std::cos(angle), 0.0f, std::sin(angle)) * 4.5f;
+        scene.registry().emplace<scene::PointLight>(light, scene::PointLight{colors[i % 6], 6.0f, 4.0f});
+    }
+    const scene::Entity spot = scene.create("Spotlight");
+    scene::Transform& spotTransform = scene.registry().get<scene::Transform>(spot);
+    spotTransform.position = vec3(-3.0f, 4.0f, 3.0f);
+    spotTransform.rotation = glm::quatLookAtRH(glm::normalize(vec3(3.0f, -4.0f, -3.0f)), vec3(0, 1, 0));
+    scene.registry().emplace<scene::SpotLight>(spot);
+
     scene.updateTransforms();
 }
 
@@ -392,7 +449,7 @@ int main(int argc, char** argv)
         ImGui::Render();
 
         // Automated captures wait until every asset has finished loading.
-        const bool assetsSettled = app.assets->loadsInFlight() == 0;
+        const bool assetsSettled = app.assets->loadsInFlight() == 0 && app.renderer->pendingUploads() == 0;
         const bool lastCaptureFrame = !options.capture.empty() && assetsSettled && readyFrames + 1 >= options.captureFrames;
         if (app.window->wasKeyPressed(platform::Key::F12) || app.requestScreenshot) {
             app.renderer->requestCapture(screenshotPath());
@@ -421,6 +478,7 @@ int main(int argc, char** argv)
     app.renderer->finishCapture();
     for (auto& [guid, loaded] : app.models) {
         app.renderer->destroyModel(loaded.handle);
+        app.renderer->destroyModel(loaded.pending);
     }
     app.assets.reset();
     app.renderer.reset();

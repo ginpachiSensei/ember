@@ -57,6 +57,22 @@ struct DirectionalLight {
     f32 intensity = 6.0f;
 };
 
+// A light that shines in every direction from the entity's position. Clustered: there can be many.
+struct PointLight {
+    vec3 color{1.0f, 0.85f, 0.6f};
+    f32 intensity = 8.0f; // brightness at 1 m
+    f32 range = 6.0f;     // meters; no light beyond
+};
+
+// A cone of light along the entity's -Z axis.
+struct SpotLight {
+    vec3 color{1.0f};
+    f32 intensity = 30.0f;
+    f32 range = 12.0f;
+    f32 innerAngle = 15.0f; // degrees: full brightness inside...
+    f32 outerAngle = 25.0f; // ...fading to nothing here
+};
+
 // Demo gameplay component: rotates the entity around an axis.
 struct Spin {
     vec3 axis{0.0f, 1.0f, 0.0f};
@@ -69,4 +85,6 @@ EMBER_REFLECT_DECLARE(ember::scene::NameComponent)
 EMBER_REFLECT_DECLARE(ember::scene::Transform)
 EMBER_REFLECT_DECLARE(ember::scene::MeshRenderer)
 EMBER_REFLECT_DECLARE(ember::scene::DirectionalLight)
+EMBER_REFLECT_DECLARE(ember::scene::PointLight)
+EMBER_REFLECT_DECLARE(ember::scene::SpotLight)
 EMBER_REFLECT_DECLARE(ember::scene::Spin)

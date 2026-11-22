@@ -15,19 +15,19 @@ constexpr VkPipelineStageFlags2 kShaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADE
                                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
-StateInfo stateInfo(ResourceState state, const VulkanTexture& t)
+// Layout (textures only), stages and memory accesses of a resource in a state.
+// storage: the texture has storage usage, so it stays in GENERAL whenever shaders touch it.
+StateInfo stateInfo(ResourceState state, bool storage, bool buffer)
 {
-    const bool storage = has(t.desc.usage, TextureUsage::Storage);
+    const VkAccessFlags2 shaderRead =
+        buffer ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     switch (state) {
     case ResourceState::Undefined:
         return {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
     case ResourceState::ShaderRead:
-        return {storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kShaderStages,
-                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+        return {storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kShaderStages, shaderRead};
     case ResourceState::ShaderReadWrite:
-        return {VK_IMAGE_LAYOUT_GENERAL, kShaderStages,
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
+        return {VK_IMAGE_LAYOUT_GENERAL, kShaderStages, shaderRead | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
     case ResourceState::ColorAttachment:
         return {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
@@ -36,13 +36,15 @@ StateInfo stateInfo(ResourceState state, const VulkanTexture& t)
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
     case ResourceState::TransferSrc:
-        return {VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                VK_ACCESS_2_TRANSFER_READ_BIT};
+        return {VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
     case ResourceState::TransferDst:
-        return {VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT};
+        return {VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
     case ResourceState::Present:
         return {VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
+    case ResourceState::IndirectArgument:
+        return {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT};
+    case ResourceState::IndexBuffer:
+        return {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT};
     }
     return {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT};
 }
@@ -50,7 +52,37 @@ StateInfo stateInfo(ResourceState state, const VulkanTexture& t)
 bool isReadOnly(ResourceState state)
 {
     return state == ResourceState::ShaderRead || state == ResourceState::TransferSrc ||
-           state == ResourceState::Present;
+           state == ResourceState::Present || state == ResourceState::IndirectArgument ||
+           state == ResourceState::IndexBuffer;
+}
+
+// A barrier may only name stages its queue supports (a compute queue has no fragment shaders).
+// Stages of other queues are dropped: that work is ordered by the semaphore the submission waits on,
+// not by this barrier. If nothing is left, the source becomes the queue's own main stage, which
+// still chains after the semaphore wait (that's what makes a layout transition happen after it).
+void fitSourceToQueue(const Queue& queue, VkPipelineStageFlags2& stages, VkAccessFlags2& access)
+{
+    if (stages == VK_PIPELINE_STAGE_2_NONE || queue.graphics) {
+        return;
+    }
+    const VkPipelineStageFlags2 kept = stages & queue.stages;
+    if (kept == 0) {
+        stages = queue.primaryStage;
+        access = VK_ACCESS_2_NONE;
+    } else {
+        stages = kept;
+    }
+}
+
+void fitDestinationToQueue(const Queue& queue, VkPipelineStageFlags2& stages, VkAccessFlags2& access)
+{
+    if (queue.graphics) {
+        return;
+    }
+    stages &= queue.stages;
+    if (stages == 0) {
+        access = VK_ACCESS_2_NONE; // the reader is on another queue and waits with a semaphore
+    }
 }
 
 VkAttachmentLoadOp toVk(LoadOp op)
@@ -65,21 +97,38 @@ VkAttachmentLoadOp toVk(LoadOp op)
 
 } // namespace
 
-void CommandList::barrier(TextureHandle handle, ResourceState newState)
+void CommandList::Impl::flushBarriers()
 {
-    VulkanTexture& t = m_impl->device->texture(handle);
-    if (t.state == newState && isReadOnly(newState)) {
+    if (imageBarriers.empty() && bufferBarriers.empty()) {
         return;
     }
-    // Write-after-write on the same state still needs a dependency (e.g. two compute passes on one image).
-    const StateInfo from = stateInfo(t.state, t);
-    const StateInfo to = stateInfo(newState, t);
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.imageMemoryBarrierCount = static_cast<u32>(imageBarriers.size());
+    dependency.pImageMemoryBarriers = imageBarriers.data();
+    dependency.bufferMemoryBarrierCount = static_cast<u32>(bufferBarriers.size());
+    dependency.pBufferMemoryBarriers = bufferBarriers.data();
+    vkCmdPipelineBarrier2(cmd, &dependency);
+    device->stats.barriers += static_cast<u32>(imageBarriers.size() + bufferBarriers.size());
+    imageBarriers.clear();
+    bufferBarriers.clear();
+}
+
+namespace {
+
+void addImageBarrier(CommandList::Impl& list, VulkanTexture& t, StateInfo from, ResourceState fromState,
+                     ResourceState newState)
+{
+    const bool storage = has(t.desc.usage, TextureUsage::Storage);
+    const StateInfo to = stateInfo(newState, storage, false);
+    const Queue& queue = list.device->queue(list.queue);
 
     VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     barrier.srcStageMask = from.stages;
-    barrier.srcAccessMask = isReadOnly(t.state) ? VK_ACCESS_2_NONE : from.access; // reads need no flush
+    barrier.srcAccessMask = isReadOnly(fromState) ? VK_ACCESS_2_NONE : from.access; // reads need no flush
     barrier.dstStageMask = to.stages;
     barrier.dstAccessMask = to.access;
+    fitSourceToQueue(queue, barrier.srcStageMask, barrier.srcAccessMask);
+    fitDestinationToQueue(queue, barrier.dstStageMask, barrier.dstAccessMask);
     barrier.oldLayout = from.layout;
     barrier.newLayout = to.layout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -87,15 +136,76 @@ void CommandList::barrier(TextureHandle handle, ResourceState newState)
     barrier.image = t.image;
     barrier.subresourceRange = {t.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
 
-    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dependency.imageMemoryBarrierCount = 1;
-    dependency.pImageMemoryBarriers = &barrier;
-    vkCmdPipelineBarrier2(m_impl->cmd, &dependency);
+    const bool nothingToDo = barrier.oldLayout == barrier.newLayout && barrier.srcStageMask == VK_PIPELINE_STAGE_2_NONE &&
+                             barrier.srcAccessMask == VK_ACCESS_2_NONE;
+    if (!nothingToDo) {
+        list.imageBarriers.push_back(barrier);
+    }
     t.state = newState;
+}
+
+} // namespace
+
+void CommandList::barrier(TextureHandle handle, ResourceState newState)
+{
+    VulkanTexture& t = m_impl->device->texture(handle);
+    if (t.state == newState && isReadOnly(newState)) {
+        return;
+    }
+    // Write-after-write in the same state still needs a dependency (e.g. two compute passes on one image).
+    const StateInfo from = stateInfo(t.state, has(t.desc.usage, TextureUsage::Storage), false);
+    addImageBarrier(*m_impl, t, from, t.state, newState);
+}
+
+void CommandList::discard(TextureHandle handle, ResourceState newState, std::span<const ResourceState> aliased)
+{
+    VulkanTexture& t = m_impl->device->texture(handle);
+    // Wait for whatever used the memory before, then transition from UNDEFINED (contents dropped).
+    StateInfo from{VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
+    bool anyWrite = false;
+    for (ResourceState previous : aliased) {
+        const StateInfo info = stateInfo(previous, true, false);
+        from.stages |= info.stages;
+        if (!isReadOnly(previous)) {
+            from.access |= info.access;
+            anyWrite = true;
+        }
+    }
+    addImageBarrier(*m_impl, t, from, anyWrite ? ResourceState::ShaderReadWrite : ResourceState::ShaderRead, newState);
+}
+
+void CommandList::barrier(BufferHandle handle, ResourceState newState)
+{
+    VulkanBuffer& b = m_impl->device->buffer(handle);
+    if (b.state == newState && isReadOnly(newState)) {
+        return;
+    }
+    const StateInfo from = stateInfo(b.state, false, true);
+    const StateInfo to = stateInfo(newState, false, true);
+    const Queue& queue = m_impl->device->queue(m_impl->queue);
+
+    VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+    barrier.srcStageMask = from.stages;
+    barrier.srcAccessMask = isReadOnly(b.state) ? VK_ACCESS_2_NONE : from.access;
+    barrier.dstStageMask = to.stages;
+    barrier.dstAccessMask = to.access;
+    fitSourceToQueue(queue, barrier.srcStageMask, barrier.srcAccessMask);
+    fitDestinationToQueue(queue, barrier.dstStageMask, barrier.dstAccessMask);
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = b.buffer;
+    barrier.offset = 0;
+    barrier.size = VK_WHOLE_SIZE;
+    // Nothing earlier to wait for (first use): no barrier needed, buffers have no layout.
+    if (barrier.srcStageMask != VK_PIPELINE_STAGE_2_NONE) {
+        m_impl->bufferBarriers.push_back(barrier);
+    }
+    b.state = newState;
 }
 
 void CommandList::globalBarrier()
 {
+    m_impl->flushBarriers();
     VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -105,19 +215,24 @@ void CommandList::globalBarrier()
     dependency.memoryBarrierCount = 1;
     dependency.pMemoryBarriers = &barrier;
     vkCmdPipelineBarrier2(m_impl->cmd, &dependency);
+    ++m_impl->device->stats.barriers;
 }
 
 void CommandList::beginRendering(const RenderingDesc& desc)
 {
     Device::Impl& d = *m_impl->device;
+    EMBER_ASSERT(m_impl->queue == QueueType::Graphics);
 
-    // Attachments are moved into the right state automatically (barriers can't go inside a render pass).
-    for (u32 i = 0; i < desc.colorCount; ++i) {
-        barrier(desc.colors[i].texture, ResourceState::ColorAttachment);
+    // Attachments are moved into the right state first (barriers can't go inside a render pass).
+    if (desc.autoBarriers) {
+        for (u32 i = 0; i < desc.colorCount; ++i) {
+            barrier(desc.colors[i].texture, ResourceState::ColorAttachment);
+        }
+        if (desc.depth.texture.isValid()) {
+            barrier(desc.depth.texture, ResourceState::DepthAttachment);
+        }
     }
-    if (desc.depth.texture.isValid()) {
-        barrier(desc.depth.texture, ResourceState::DepthAttachment);
-    }
+    m_impl->flushBarriers();
 
     VkRenderingAttachmentInfo colors[kMaxColorAttachments] = {};
     VkExtent2D extent{};
@@ -196,21 +311,25 @@ void CommandList::bindIndexBuffer(BufferHandle buffer, u64 offset)
 
 void CommandList::draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance)
 {
+    EMBER_ASSERT(m_impl->imageBarriers.empty() && m_impl->bufferBarriers.empty()); // not allowed inside rendering
     vkCmdDraw(m_impl->cmd, vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
 void CommandList::drawIndexed(u32 indexCount, u32 instanceCount, u32 firstIndex, i32 vertexOffset, u32 firstInstance)
 {
+    EMBER_ASSERT(m_impl->imageBarriers.empty() && m_impl->bufferBarriers.empty());
     vkCmdDrawIndexed(m_impl->cmd, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
 void CommandList::dispatch(u32 groupsX, u32 groupsY, u32 groupsZ)
 {
+    m_impl->flushBarriers();
     vkCmdDispatch(m_impl->cmd, groupsX, groupsY, groupsZ);
 }
 
 void CommandList::copyBuffer(BufferHandle src, u64 srcOffset, BufferHandle dst, u64 dstOffset, u64 size)
 {
+    m_impl->flushBarriers();
     Device::Impl& d = *m_impl->device;
     VkBufferCopy region{srcOffset, dstOffset, size};
     vkCmdCopyBuffer(m_impl->cmd, d.buffer(src).buffer, d.buffer(dst).buffer, 1, &region);
@@ -218,6 +337,7 @@ void CommandList::copyBuffer(BufferHandle src, u64 srcOffset, BufferHandle dst, 
 
 void CommandList::copyBufferToTexture(BufferHandle src, u64 srcOffset, TextureHandle dst, u32 mip, u32 layer)
 {
+    m_impl->flushBarriers();
     Device::Impl& d = *m_impl->device;
     const VulkanTexture& t = d.texture(dst);
     EMBER_ASSERT(t.state == ResourceState::TransferDst);
@@ -232,6 +352,7 @@ void CommandList::copyBufferToTexture(BufferHandle src, u64 srcOffset, TextureHa
 
 void CommandList::copyTextureToBuffer(TextureHandle src, BufferHandle dst, u64 dstOffset)
 {
+    m_impl->flushBarriers();
     Device::Impl& d = *m_impl->device;
     const VulkanTexture& t = d.texture(src);
     EMBER_ASSERT(t.state == ResourceState::TransferSrc);
@@ -258,6 +379,11 @@ void CommandList::endLabel()
     if (m_impl->device->debugUtils) {
         vkCmdEndDebugUtilsLabelEXT(m_impl->cmd);
     }
+}
+
+QueueType CommandList::queue() const
+{
+    return m_impl->queue;
 }
 
 } // namespace ember::rhi

@@ -2,12 +2,16 @@
 
 #include "Sandbox.h"
 
+#include "ember/core/Log.h"
 #include "ember/debugui/Inspector.h"
+#include "ember/render/RenderGraph.h"
 
 #include <IconsFontAwesome6.h>
 #include <imgui.h>
 #include <imgui_stdlib.h>
 
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace sandbox {
@@ -178,6 +182,78 @@ void drawInspector(App& app)
     ImGui::End();
 }
 
+const char* queueLabel(render::RGQueue queue)
+{
+    return queue == render::RGQueue::Graphics ? "graphics" : "async compute";
+}
+
+// What the renderer's frame graph compiled into: passes, submissions, transient memory.
+void drawRenderGraph(App& app)
+{
+    const render::RenderGraph& graph = app.renderer->graph();
+    const render::RGStats& stats = graph.stats();
+    const rhi::Device::FrameStats deviceStats = app.device->lastFrameStats();
+    constexpr f64 kMiB = 1024.0 * 1024.0;
+
+    ImGui::Text("%u passes (%u culled), %u submissions, %u barriers", stats.passes, stats.culledPasses,
+                deviceStats.submissions, deviceStats.barriers);
+    ImGui::Text("Transient memory: %.1f MiB, %.1f MiB without aliasing", static_cast<f64>(stats.transientBytesAliased) / kMiB,
+                static_cast<f64>(stats.transientBytes) / kMiB);
+    ImGui::TextDisabled("Heap per frame in flight: %.1f MiB", static_cast<f64>(stats.heapBytes) / kMiB);
+    for (rhi::QueueType q : {rhi::QueueType::Compute, rhi::QueueType::Transfer}) {
+        const rhi::Device::QueueInfo info = app.device->queueInfo(q);
+        ImGui::TextDisabled("%s queue: %s (family %u)", q == rhi::QueueType::Compute ? "Compute" : "Transfer",
+                            info.dedicated ? "separate" : "shares graphics", info.family);
+    }
+    ImGui::TextDisabled("Environment bakes on async compute: %u", app.renderer->stats().environmentBakes);
+
+    if (ImGui::BeginTable("##passes", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Pass");
+        ImGui::TableSetupColumn("Queue");
+        ImGui::TableSetupColumn("Submission");
+        ImGui::TableHeadersRow();
+        for (const render::RGPassInfo& pass : graph.passes()) {
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(pass.name);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(queueLabel(pass.queue));
+            ImGui::TableNextColumn();
+            if (pass.culled) {
+                ImGui::TextDisabled("culled");
+            } else {
+                const render::RGBatchInfo& batch = graph.batches()[pass.batch];
+                ImGui::Text("#%u%s%s", pass.batch, batch.final ? " (main list)" : "",
+                            batch.waitBatches.empty() ? "" : " waits");
+            }
+        }
+        ImGui::EndTable();
+    }
+    if (ImGui::BeginTable("##resources", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Transient");
+        ImGui::TableSetupColumn("Size @ offset");
+        ImGui::TableSetupColumn("Passes");
+        ImGui::TableHeadersRow();
+        for (const render::RGResourceInfo& r : graph.resources()) {
+            if (r.imported || r.firstPass == ~0u) {
+                continue;
+            }
+            ImGui::TableNextColumn();
+            ImGui::Text("%s%s", r.name, r.aliasable ? "" : " *");
+            ImGui::TableNextColumn();
+            ImGui::Text("%.1f @ %.1f MiB", static_cast<f64>(r.size) / kMiB, static_cast<f64>(r.offset) / kMiB);
+            ImGui::TableNextColumn();
+            ImGui::Text("%u-%u", r.firstPass, r.lastPass);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled("* used by async compute, never shares memory");
+    if (ImGui::Button(ICON_FA_FILE_EXPORT "  Export Graphviz (.dot)")) {
+        const std::filesystem::path path = std::filesystem::absolute("render_graph.dot");
+        std::ofstream(path) << graph.toGraphviz();
+        EMBER_LOG_INFO("Wrote {} (render it with: dot -Tsvg render_graph.dot -o render_graph.svg)", path.string());
+    }
+}
+
 void drawEnginePanel(App& app)
 {
     // Starts collapsed, next to the main panel; expand it from its title bar.
@@ -218,6 +294,10 @@ void drawEnginePanel(App& app)
     if (ImGui::CollapsingHeader(ICON_FA_LIST_CHECK "  Jobs")) {
         ImGui::Text("%u threads (main + %u workers)", app.jobs->threadCount(), app.jobs->threadCount() - 1);
         ImGui::TextDisabled("World transforms and asset loads run on the workers.");
+    }
+
+    if (ImGui::CollapsingHeader(ICON_FA_DIAGRAM_PROJECT "  Render graph", ImGuiTreeNodeFlags_DefaultOpen)) {
+        drawRenderGraph(app);
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_BOX_ARCHIVE "  Assets", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -264,19 +344,39 @@ void drawRenderPanel(App& app)
         ImGui::TextDisabled("%u x %u  |  %u draws  |  %u shadow draws  |  %.1fk tris", app.device->backbufferWidth(),
                             app.device->backbufferHeight(), stats.drawCalls, stats.shadowDrawCalls,
                             static_cast<f32>(stats.triangles) / 1000.0f);
+        ImGui::TextDisabled("%u culled (frustum)  |  %u point/spot lights", stats.culledDraws, stats.lights);
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_CAMERA "  Image", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderFloat("Exposure (EV)", &settings.exposureEv, -6.0f, 6.0f, "%.1f");
+        ImGui::Checkbox("Auto exposure", &settings.autoExposure);
+        ImGui::SliderFloat(settings.autoExposure ? "Compensation (EV)" : "Exposure (EV)", &settings.exposureEv, -6.0f,
+                           6.0f, "%.1f");
+        if (settings.autoExposure) {
+            ImGui::SliderFloat("Adaptation speed", &settings.autoExposureSpeed, 0.1f, 10.0f, "%.1f");
+        }
         const char* tonemappers[] = {"None (clip)", "Reinhard", "ACES (fitted)", "AgX", "Khronos PBR Neutral"};
         int tonemapper = static_cast<int>(settings.tonemapper);
         if (ImGui::Combo("Tonemapper", &tonemapper, tonemappers, IM_ARRAYSIZE(tonemappers))) {
             settings.tonemapper = static_cast<render::Tonemapper>(tonemapper);
         }
-        const char* views[] = {"Lit", "Base color", "Normals", "Roughness", "Metallic", "Occlusion", "Shadow"};
+        const char* views[] = {"Lit",    "Base color", "Normals",  "Roughness",         "Metallic",
+                               "Occlusion", "Shadow",   "Cascades", "Ambient occlusion", "Lights per cluster"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);
+        }
+        ImGui::Checkbox("TAA", &settings.taa);
+        ImGui::SameLine();
+        ImGui::Checkbox("Bloom", &settings.bloom);
+        ImGui::SameLine();
+        ImGui::Checkbox("Frustum culling", &settings.frustumCulling);
+        if (settings.bloom) {
+            ImGui::SliderFloat("Bloom strength", &settings.bloomStrength, 0.0f, 0.3f, "%.3f");
+        }
+        ImGui::Checkbox("SSAO", &settings.ssao);
+        if (settings.ssao) {
+            ImGui::SliderFloat("SSAO radius", &settings.ssaoRadius, 0.05f, 3.0f, "%.2f m");
+            ImGui::SliderFloat("SSAO intensity", &settings.ssaoIntensity, 0.0f, 4.0f);
         }
         if (ImGui::Button(ICON_FA_IMAGE "  Screenshot (F12)")) {
             app.requestScreenshot = true;
@@ -302,9 +402,15 @@ void drawRenderPanel(App& app)
                 index = i;
             }
         }
-        if (ImGui::Combo("Map size", &index, "512\0" "1024\0" "2048\0" "4096\0\0")) {
+        if (ImGui::Combo("Cascade size", &index, "512\0" "1024\0" "2048\0" "4096\0\0")) {
             settings.shadowMapSize = sizes[index];
         }
+        int cascades = static_cast<int>(settings.cascadeCount);
+        if (ImGui::SliderInt("Cascades", &cascades, 1, 4)) {
+            settings.cascadeCount = static_cast<u32>(cascades);
+        }
+        ImGui::SliderFloat("Shadow distance", &settings.shadowDistance, 5.0f, 200.0f, "%.0f m");
+        ImGui::SliderFloat("Split lambda", &settings.cascadeSplitLambda, 0.0f, 1.0f);
         ImGui::SliderFloat("Depth bias", &settings.shadowBiasConstant, 0.0f, 10.0f);
         ImGui::SliderFloat("Slope bias", &settings.shadowBiasSlope, 0.0f, 10.0f);
         ImGui::SliderFloat("Normal bias (texels)", &settings.shadowNormalBias, 0.0f, 5.0f);

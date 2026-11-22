@@ -41,6 +41,21 @@ using ModelHandle = Handle<ModelTag>;
 struct RenderInstance {
     ModelHandle model;
     mat4 transform{1.0f};
+    u64 id = 0; // stable across frames (e.g. the entity), for motion vectors; 0 = no motion
+};
+
+enum class LightType : u32 { Point, Spot };
+
+// A point or spot light. Shaded with clustered forward lighting, so there can be many of them.
+struct LocalLight {
+    LightType type = LightType::Point;
+    vec3 position{0.0f};
+    vec3 direction{0.0f, 0.0f, -1.0f}; // spot lights shine this way
+    vec3 color{1.0f};
+    f32 intensity = 10.0f; // candela-like: radiance at 1 m
+    f32 range = 8.0f;      // no light beyond this distance
+    f32 innerAngle = glm::radians(20.0f); // spot cone: full intensity inside...
+    f32 outerAngle = glm::radians(30.0f); // ...fading to zero here
 };
 
 // Everything the renderer needs for one frame: a flat snapshot, filled in by the game side.
@@ -49,21 +64,51 @@ struct RenderScene {
     Camera camera;
     DirectionalLight sun;
     std::vector<RenderInstance, memory::TrackedAllocator<RenderInstance, memory::Tag::Render>> instances;
+    std::vector<LocalLight, memory::TrackedAllocator<LocalLight, memory::Tag::Render>> lights;
 };
 
 enum class Tonemapper : u32 { None, Reinhard, Aces, AgX, PbrNeutral };
-enum class DebugView : u32 { Lit, BaseColor, Normals, Roughness, Metallic, Occlusion, Shadow };
+enum class DebugView : u32 {
+    Lit,
+    BaseColor,
+    Normals,
+    Roughness,
+    Metallic,
+    Occlusion,
+    Shadow,
+    Cascades,
+    AmbientOcclusion,
+    LightComplexity, // lights per cluster
+};
 
 struct RenderSettings {
-    f32 exposureEv = -1.0f; // exposure in stops (EV); 0 = x1
+    // Exposure in stops (EV). Auto exposure on: added on top of the metered exposure (compensation).
+    f32 exposureEv = 0.0f;
+    bool autoExposure = true;
+    f32 autoExposureMinEv = -8.0f;
+    f32 autoExposureMaxEv = 6.0f;
+    f32 autoExposureSpeed = 2.0f;
     Tonemapper tonemapper = Tonemapper::AgX;
     DebugView debugView = DebugView::Lit;
     f32 iblIntensity = 1.0f;
     f32 skyIntensity = 1.0f;
-    u32 shadowMapSize = 2048;
+
+    // Cascaded shadow maps.
+    u32 shadowMapSize = 2048;      // per cascade; the atlas is 2x2 cascades
+    u32 cascadeCount = 4;
+    f32 shadowDistance = 40.0f;    // meters; no sun shadows beyond
+    f32 cascadeSplitLambda = 0.75f; // 0 = even splits, 1 = logarithmic
     f32 shadowBiasConstant = 1.5f; // depth bias in depth-buffer units
     f32 shadowBiasSlope = 2.0f;
-    f32 shadowNormalBias = 2.5f;   // in shadow-map texels
+    f32 shadowNormalBias = 1.5f;   // in shadow-map texels
+
+    bool ssao = true;
+    f32 ssaoRadius = 0.6f;   // meters
+    f32 ssaoIntensity = 1.0f;
+    bool taa = true;
+    bool bloom = true;
+    f32 bloomStrength = 0.04f;
+    bool frustumCulling = true;
 };
 
 struct RenderStats {
@@ -72,6 +117,9 @@ struct RenderStats {
     u32 drawCalls = 0;
     u32 triangles = 0;
     u32 shadowDrawCalls = 0;
+    u32 culledDraws = 0;  // primitives skipped by frustum culling (camera)
+    u32 lights = 0;
+    u32 environmentBakes = 0; // image-based lighting bakes since start (async compute)
 };
 
 struct RendererDesc {
@@ -81,6 +129,8 @@ struct RendererDesc {
     std::filesystem::path shaderSourceDir;
 };
 
+class RenderGraph;
+
 class Renderer {
 public:
     static std::unique_ptr<Renderer> create(rhi::Device& device, const RendererDesc& desc = {});
@@ -89,8 +139,11 @@ public:
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
-    // Copies a model's geometry, materials and textures to the GPU (blocking).
+    // Starts copying a model's geometry, materials and textures to the GPU on the transfer queue
+    // and returns at once. The model isn't drawn until the copy finishes (see isModelReady).
     ModelHandle uploadModel(const asset::Model& model);
+    bool isModelReady(ModelHandle model) const;
+    u32 pendingUploads() const; // models still being copied
     void destroyModel(ModelHandle model);
     // Bounds of the model's own scene (before the instance transform).
     void modelBounds(ModelHandle model, vec3& outMin, vec3& outMax) const;
@@ -115,6 +168,7 @@ public:
 
     RenderSettings& settings();
     const RenderStats& stats() const;
+    const RenderGraph& graph() const; // the last frame's compiled render graph (for the editor)
 
     struct Impl;
 

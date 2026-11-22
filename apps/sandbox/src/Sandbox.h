@@ -39,9 +39,12 @@ struct FlyCamera {
 };
 
 // GPU copy of a model asset, re-uploaded when the asset manager reports a new version (hot reload).
+// A new version is uploaded into `pending` while `handle` keeps drawing; they swap once it's on the GPU.
 struct LoadedModel {
     render::ModelHandle handle;
     u32 version = 0;
+    render::ModelHandle pending;
+    u32 pendingVersion = 0;
     bool usedThisFrame = false;
 };
 
