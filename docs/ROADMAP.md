@@ -38,9 +38,10 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 - [x] TAA, bloom, SSAO (async compute), histogram auto-exposure
 
 ## Phase 5: GPU-driven rendering (base for Nanite)
-- [ ] Meshlets (meshoptimizer)
-- [ ] GPU frustum + two-pass Hi-Z occlusion culling
-- [ ] Indirect draws / mesh shaders
+- [x] Meshlets (meshoptimizer: 64 verts / 124 tris, bounding spheres + normal cones, cooked)
+- [x] GPU frustum + two-pass Hi-Z occlusion culling (camera; cascades frustum-culled on async compute)
+- [x] Indirect draws / mesh shaders (task shaders cull meshlets; drawIndirectCount fallback)
+- [x] Measured at scale: stress city (`--stress`), per-pass GPU timers, meshlet unit tests
 
 ## Phase 6: Virtualized geometry (Nanite core)
 - [ ] Visibility buffer + material resolve
@@ -58,6 +59,8 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 - [ ] TAA upscaler (TSR-like); FSR/DLSS integration
 
 ## Phase 9: Game layer
+- [ ] `runtime` module: the engine owns its services and the frame loop; apps implement `Application`
+      ([design](design/runtime-module.md)). Do this before any second app, or before physics/scripting
 - [ ] Jolt physics, animation, audio (miniaudio), scripting, ImGui editor
 
 ## Phase 10: Scale

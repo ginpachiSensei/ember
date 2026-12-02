@@ -14,6 +14,7 @@
 #include <deque>
 #include <functional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace ember::rhi {
@@ -127,6 +128,8 @@ struct CommandList::Impl {
     // Barriers waiting to be recorded together in one vkCmdPipelineBarrier2 call.
     std::vector<VkImageMemoryBarrier2> imageBarriers;
     std::vector<VkBufferMemoryBarrier2> bufferBarriers;
+    bool frameList = false;      // from beginList: may write timestamps
+    std::vector<u32> openTimers; // FrameData::timers indices (~0u: not timed)
 
     void flushBarriers();
 };
@@ -144,8 +147,21 @@ struct QueueFrame {
 // upload never holds up the frame loop.
 inline constexpr u32 kFrameQueues = 2;
 
+// GPU timers: two timestamps each, in the frame slot's query pool.
+inline constexpr u32 kMaxTimestamps = 512;
+
+struct GpuTimer {
+    std::string name;
+    QueueType queue;
+    u32 depth;
+    u32 query; // start; the end is query + 1
+};
+
 struct FrameData {
     std::array<QueueFrame, kFrameQueues> queues;
+    VkQueryPool timestamps = VK_NULL_HANDLE;
+    u32 queriesUsed = 0;
+    std::vector<GpuTimer> timers;
     VkSemaphore imageAvailable = VK_NULL_HANDLE; // signaled when the swapchain image can be drawn to
     u64 frameNumber = 0;                         // which frame last used this slot
     std::array<u64, kFrameQueues> timelineValues{}; // reached once the GPU finished that frame
@@ -162,6 +178,11 @@ struct Device::Impl {
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties gpuProperties{};
     u32 graphicsFamily = 0;
+    Device::Features features;
+    // Every shader stage the device has enabled (task/mesh only with mesh shaders): what barriers
+    // for "shader read/write" wait on.
+    VkPipelineStageFlags2 shaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
     VkDevice device = VK_NULL_HANDLE;
     VkQueue graphicsQueue = VK_NULL_HANDLE;
@@ -203,6 +224,11 @@ struct Device::Impl {
 
     Device::FrameStats stats;     // being counted for the current frame
     Device::FrameStats lastStats; // of the previous frame
+
+    f32 timestampPeriodNs = 0.0f;                  // 0: timestamps unsupported
+    std::array<u64, kFrameQueues> timestampMask{}; // valid bits per queue (0: that queue can't time)
+    std::vector<Device::GpuTiming> timings;        // of the newest finished frame
+    void collectTimings(FrameData& frame);
 
     // Destruction waits until the GPU finished the frame that might still use the resource,
     // and any transfer submitted before the destroy call.

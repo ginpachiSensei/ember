@@ -1,46 +1,25 @@
 // Forward+ PBR mesh shading: the sun with cascaded shadows, clustered point/spot lights,
 // image-based lighting with SSAO, and motion vectors for TAA.
-// Also the depth-only entry points: depth prepass and shadow cascades.
+// The fragment shaders here are used by both draw paths; the vertex shaders are the indirect-draw
+// path (meshlet_task.slang, meshlet.slang, meshlet_depth.slang: the mesh shader path).
 
-#include "core/Common.slang"
+#include "core/Geometry.slang"
 #include "core/Pbr.slang"
 
-[[vk::push_constant]] DrawPush pc;
-
-struct VSOut {
-    float4 position : SV_Position;
-    float3 worldPos : POSITION0;
-    float3 normal : NORMAL0;
-    float2 uv : TEXCOORD0;
-    float4 currClip : TEXCOORD1; // without jitter, for motion vectors
-    float4 prevClip : TEXCOORD2;
-};
-
-// The depth prepass and the main pass must produce bit-identical depth (the main pass tests
-// GreaterEqual against it), so both compute the position through this one function.
-float4 clipPosition(float4x4 viewProj, float4 world)
+// Indirect draws come from a culling shader: one non-indexed draw per visible Draw, with
+// firstInstance = the draw's index. The vertex shader pulls its index from the draw's index
+// buffer itself, so draws of different models (different buffers) fit in one indirect call.
+// (SV_Vulkan* = the raw Vulkan values; SV_VertexID/SV_InstanceID would subtract the bases.)
+Vertex pullVertex(Draw draw, uint vertexId)
 {
-    return mul(viewProj, world);
+    return draw.vertices[draw.indices[draw.firstIndex + vertexId] + draw.firstVertex];
 }
 
-// SV_VulkanVertexID includes the draw's vertexOffset. SV_VertexID would subtract it (D3D rules),
-// and every mesh after the first in a shared vertex buffer would read the wrong vertices.
 [shader("vertex")]
-VSOut vsMain(uint vertexId : SV_VulkanVertexID)
+VSOut vsMain(uint vertexId : SV_VulkanVertexID, uint drawIndex : SV_VulkanInstanceID)
 {
-    Vertex v = pc.vertices[vertexId];
-    DrawInstance inst = pc.instances[pc.instanceIndex];
-    float4 world = mul(inst.model, float4(v.position, 1.0));
-    float4 prevWorld = mul(inst.prevModel, float4(v.position, 1.0));
-
-    VSOut o;
-    o.position = clipPosition(pc.frame->viewProj, world);
-    o.worldPos = world.xyz;
-    o.normal = mul(cofactor(inst.model), v.normal);
-    o.uv = v.uv;
-    o.currClip = mul(pc.frame->viewProjNoJitter, world);
-    o.prevClip = mul(pc.frame->prevViewProjNoJitter, prevWorld);
-    return o;
+    Draw draw = pc.draws[drawIndex];
+    return mainVertex(draw, pullVertex(draw, vertexId), drawIndex, drawIndex);
 }
 
 // Normal mapping without stored tangents: build the tangent frame from screen-space derivatives.
@@ -208,11 +187,21 @@ float3 heatmap(float t)
     return saturate(float3(t * 3.0 - 1.5, t < 0.5 ? t * 2.0 : 2.0 - t * 2.0, 1.5 - t * 3.0));
 }
 
+// A distinct color per meshlet (or per draw), from a hash of its id.
+float3 clusterColor(uint id)
+{
+    uint h = id * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return float3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0 * 0.8 + 0.2;
+}
+
 [shader("fragment")]
 MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
 {
     FrameData frame = *pc.frame;
-    Material m = pc.materials[pc.materialIndex];
+    Draw draw = pc.draws[input.drawIndex];
+    Material m = draw.materials[draw.materialIndex];
 
     float4 baseColor = sampleTexture(m.baseColorTexture, frame.linearSampler, input.uv) * m.baseColorFactor;
     if ((m.flags & MATERIAL_ALPHA_MASK) != 0 && baseColor.a < m.alphaCutoff) {
@@ -275,6 +264,7 @@ MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
     }
     case 8: color = float3(ao); break;
     case 9: color = lightCount == 0 ? float3(0.02) : heatmap(saturate(float(lightCount) / 16.0)); break;
+    case 10: color = clusterColor(input.cluster) * (0.35 + 0.65 * saturate(dot(N, L) * 0.5 + 0.5)); break;
     default: break;
     }
 
@@ -290,38 +280,20 @@ MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
 // Depth only: the depth prepass (camera) and shadow cascades (sun).
 // ---------------------------------------------------------------------------------------------
 
-struct DepthOut {
-    float4 position : SV_Position;
-    float2 uv : TEXCOORD0;
-};
-
+// Camera depth prepass, or a shadow cascade (pc.cascade).
 [shader("vertex")]
-DepthOut vsDepth(uint vertexId : SV_VulkanVertexID)
+DepthOut vsDepth(uint vertexId : SV_VulkanVertexID, uint drawIndex : SV_VulkanInstanceID)
 {
-    Vertex v = pc.vertices[vertexId];
-    DrawInstance inst = pc.instances[pc.instanceIndex];
-    DepthOut o;
-    o.position = clipPosition(pc.frame->viewProj, mul(inst.model, float4(v.position, 1.0)));
-    o.uv = v.uv;
-    return o;
-}
-
-[shader("vertex")]
-DepthOut vsShadow(uint vertexId : SV_VulkanVertexID)
-{
-    Vertex v = pc.vertices[vertexId];
-    DrawInstance inst = pc.instances[pc.instanceIndex];
-    DepthOut o;
-    o.position = mul(pc.frame->cascadeViewProj[pc.cascade], mul(inst.model, float4(v.position, 1.0)));
-    o.uv = v.uv;
-    return o;
+    Draw draw = pc.draws[drawIndex];
+    return depthVertex(draw, pullVertex(draw, vertexId), drawIndex);
 }
 
 // Only used for alpha-masked materials (leaves, fences), so their holes stay open.
 [shader("fragment")]
 void psDepthMasked(DepthOut input)
 {
-    Material m = pc.materials[pc.materialIndex];
+    Draw draw = pc.draws[input.drawIndex];
+    Material m = draw.materials[draw.materialIndex];
     float alpha = sampleTexture(m.baseColorTexture, pc.frame->linearSampler, input.uv).a * m.baseColorFactor.a;
     if (alpha < m.alphaCutoff) {
         discard;

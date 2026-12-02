@@ -677,6 +677,13 @@ SamplerHandle Device::createSampler(const SamplerDesc& desc)
     info.maxLod = VK_LOD_CLAMP_NONE;
     info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
 
+    VkSamplerReductionModeCreateInfo reduction{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
+    if (desc.reduction != SamplerReduction::WeightedAverage) {
+        reduction.reductionMode =
+            desc.reduction == SamplerReduction::Min ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+        info.pNext = &reduction;
+    }
+
     VulkanSampler sampler;
     EMBER_VK_CHECK(vkCreateSampler(d.device, &info, nullptr, &sampler.sampler));
     sampler.index = d.samplerIndices.allocate();
@@ -726,24 +733,46 @@ VkShaderModule createShaderModule(VkDevice device, const ShaderModuleDesc& desc)
 PipelineHandle Device::createGraphicsPipeline(const GraphicsPipelineDesc& desc)
 {
     Impl& d = *m_impl;
-    if (desc.vertex.spirv.empty()) {
-        EMBER_LOG_ERROR("Pipeline '{}' has no vertex shader", desc.debugName ? desc.debugName : "?");
+    const char* name = desc.debugName ? desc.debugName : "?";
+    const bool meshShading = !desc.mesh.spirv.empty();
+    if (meshShading && !d.features.meshShaders) {
+        EMBER_LOG_ERROR("Pipeline '{}' uses mesh shaders, which this GPU doesn't support", name);
+        return {};
+    }
+    if (!meshShading && desc.vertex.spirv.empty()) {
+        EMBER_LOG_ERROR("Pipeline '{}' has no vertex or mesh shader", name);
         return {};
     }
 
-    VkShaderModule vertexModule = createShaderModule(d.device, desc.vertex);
-    VkShaderModule fragmentModule =
-        desc.fragment.spirv.empty() ? VK_NULL_HANDLE : createShaderModule(d.device, desc.fragment);
-
-    VkPipelineShaderStageCreateInfo stages[2] = {};
-    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vertexModule;
-    stages[0].pName = desc.vertex.entryPoint;
-    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragmentModule;
-    stages[1].pName = desc.fragment.entryPoint;
+    // Stages in pipeline order: vertex, or task (optional) + mesh; then fragment (optional).
+    struct Stage {
+        VkShaderStageFlagBits stage;
+        const ShaderModuleDesc* desc;
+    };
+    Stage wanted[3];
+    u32 wantedCount = 0;
+    if (meshShading) {
+        if (!desc.task.spirv.empty()) {
+            wanted[wantedCount++] = {VK_SHADER_STAGE_TASK_BIT_EXT, &desc.task};
+        }
+        wanted[wantedCount++] = {VK_SHADER_STAGE_MESH_BIT_EXT, &desc.mesh};
+    } else {
+        wanted[wantedCount++] = {VK_SHADER_STAGE_VERTEX_BIT, &desc.vertex};
+    }
+    if (!desc.fragment.spirv.empty()) {
+        wanted[wantedCount++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &desc.fragment};
+    }
+    VkShaderModule modules[3] = {};
+    VkPipelineShaderStageCreateInfo stages[3] = {};
+    bool modulesOk = true;
+    for (u32 i = 0; i < wantedCount; ++i) {
+        modules[i] = createShaderModule(d.device, *wanted[i].desc);
+        modulesOk = modulesOk && modules[i] != VK_NULL_HANDLE;
+        stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[i].stage = wanted[i].stage;
+        stages[i].module = modules[i];
+        stages[i].pName = wanted[i].desc->entryPoint;
+    }
 
     // Vertices are pulled from buffers by the shader (device addresses), so there is no vertex input state.
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -811,10 +840,10 @@ PipelineHandle Device::createGraphicsPipeline(const GraphicsPipelineDesc& desc)
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     info.pNext = &rendering;
-    info.stageCount = fragmentModule ? 2 : 1;
+    info.stageCount = wantedCount;
     info.pStages = stages;
-    info.pVertexInputState = &vertexInput;
-    info.pInputAssemblyState = &inputAssembly;
+    info.pVertexInputState = meshShading ? nullptr : &vertexInput; // mesh shaders make their own primitives
+    info.pInputAssemblyState = meshShading ? nullptr : &inputAssembly;
     info.pViewportState = &viewport;
     info.pRasterizationState = &raster;
     info.pMultisampleState = &multisample;
@@ -826,14 +855,14 @@ PipelineHandle Device::createGraphicsPipeline(const GraphicsPipelineDesc& desc)
     VulkanPipeline pipeline;
     pipeline.bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
-    if (vertexModule && (fragmentModule || desc.fragment.spirv.empty())) {
+    if (modulesOk) {
         result = vkCreateGraphicsPipelines(d.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline.pipeline);
     }
-    vkDestroyShaderModule(d.device, vertexModule, nullptr);
-    vkDestroyShaderModule(d.device, fragmentModule, nullptr);
+    for (u32 i = 0; i < wantedCount; ++i) {
+        vkDestroyShaderModule(d.device, modules[i], nullptr);
+    }
     if (result != VK_SUCCESS) {
-        EMBER_LOG_ERROR("Failed to create pipeline '{}': {}", desc.debugName ? desc.debugName : "?",
-                        vkResultName(result));
+        EMBER_LOG_ERROR("Failed to create pipeline '{}': {}", name, vkResultName(result));
         return {};
     }
     d.setDebugName(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<u64>(pipeline.pipeline), desc.debugName);

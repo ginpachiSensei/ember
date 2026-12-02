@@ -109,23 +109,162 @@ struct FrameData {
     float clusterFar;
 };
 
-// One mesh instance's transforms. prevModel: last frame's, for motion vectors.
-struct DrawInstance {
-    float4x4 model;
-    float4x4 prevModel;
+// ---------------------------------------------------------------------------------------------
+// GPU-driven rendering: draws, meshlets, culling views
+// ---------------------------------------------------------------------------------------------
+
+// A cluster of up to 64 vertices / 124 triangles of one primitive (see asset::Meshlet).
+struct Meshlet {
+    float3 center; // bounding sphere, object space
+    float radius;
+    float3 coneAxis; // normal cone (back-face culling of the whole meshlet)
+    float coneCutoff;
+    uint vertexOffset;   // into Draw::meshletVertices
+    uint triangleOffset; // into Draw::meshletTriangles, in bytes
+    uint vertexCount;
+    uint triangleCount;
 };
+
+// Which pipeline draws a draw (they differ in culling and alpha testing).
+static const uint BIN_OPAQUE = 0;       // back faces culled
+static const uint BIN_DOUBLE_SIDED = 1;
+static const uint BIN_MASKED = 2;       // alpha tested, double-sided
+static const uint CAMERA_BINS = 3;
+static const uint SHADOW_BINS = 2;      // shadows draw both sides anyway: opaque + masked
+
+// One mesh primitive placed in the world: everything culling and drawing it needs.
+// The CPU writes the array every frame; culling shaders turn it into draw lists.
+struct Draw {
+    float4x4 model;
+    float4x4 prevModel; // last frame's, for motion vectors
+    Vertex* vertices;
+    uint* indices;            // indirect-draw path: vertices are pulled through these
+    Material* materials;
+    Meshlet* meshlets;        // this primitive's first meshlet
+    uint* meshletVertices;
+    uint* meshletTriangles;   // bytes, 4 per uint
+    float4 sphere;            // world-space bounding sphere
+    uint materialIndex;
+    uint meshletCount;
+    uint firstIndex;
+    uint indexCount;
+    uint firstVertex;
+    uint bin;
+    float maxScale;           // largest axis scale of `model` (scales meshlet spheres)
+    uint pad;
+};
+
+static const uint CULL_VIEW_OCCLUSION = 1; // test against the Hi-Z pyramid (camera only)
+static const uint CULL_VIEW_CONE = 2;      // back-face cull meshlets by their normal cone
+
+// A view that things are culled for: the camera, or one shadow cascade.
+struct CullView {
+    float4 planes[5]; // inside when dot(xyz, p) + w >= 0; camera: sides + near, cascade: sides + far
+    float4x4 view;    // world -> view (occlusion)
+    float3 eye;       // camera position (cone culling)
+    uint flags;       // CULL_VIEW_*
+    float P00;        // projection scale x, y (occlusion: sphere -> screen rectangle)
+    float P11;
+    float nearPlane;
+    uint hizTexture;  // depth pyramid (min of each texel's footprint), bindless
+    float2 hizSize;   // its mip 0 size
+    uint hizSampler;  // min-reduction sampler
+    uint hizMips;
+};
+
+// Work for one task shader workgroup: up to 32 meshlets of one draw.
+struct TaskItem {
+    uint drawIndex;
+    uint firstMeshlet; // relative to the draw's meshlets
+};
+
+static const uint TASK_GROUP_SIZE = 32;
+
+// Counters written by the culling and task shaders, read back by the CPU (stats).
+struct CullStats {
+    uint draws;              // considered by camera culling
+    uint drawsEarly;         // drawn in the first pass (visible last frame)
+    uint drawsLate;          // drawn in the second pass (newly visible)
+    uint drawsFrustumCulled;
+    uint drawsOccluded;
+    uint meshletsDrawn;
+    uint meshletsFrustumCulled;
+    uint meshletsBackfacing;
+    uint meshletsOccluded;
+    uint triangles;
+    uint pad[6];
+};
+
+static const uint DRAW_OCCLUSION = 1;      // task shader: test meshlets against the Hi-Z pyramid
+static const uint DRAW_STATS = 2;          // count meshlets/triangles into CullStats
+static const uint DRAW_MESHLET_CULLING = 4; // task shader: cull meshlets at all
+static const uint NO_CASCADE = 0xffffffff;
 
 // Push constants for mesh draws (depth, shadow and main passes).
 struct DrawPush {
     FrameData* frame;
-    Vertex* vertices;
-    Material* materials;
-    DrawInstance* instances;
-    uint materialIndex;
-    uint instanceIndex;
-    uint cascade;
+    Draw* draws;
+    TaskItem* items; // mesh shaders: this list's task items
+    CullView* views;
+    CullStats* stats;
+    uint view;    // which CullView the task shader culls meshlets against
+    uint cascade; // shadow cascade; NO_CASCADE = camera
+    uint flags;   // DRAW_*
     uint pad;
 };
+
+// Bounding sphere vs. the view's planes.
+bool sphereInFrustum(CullView v, float4 sphere)
+{
+    for (uint i = 0; i < 5; ++i) {
+        if (dot(v.planes[i].xyz, sphere.xyz) + v.planes[i].w < -sphere.w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Screen rectangle (uv, y down) of a sphere given in view space with z pointing forward.
+// Mara & McGuire, "2D Polyhedral Bounds of a Clipped, Perspective-Projected 3D Sphere" (2013),
+// as used by Kapoulkine's niagara. False if the sphere crosses the near plane.
+bool projectSphere(float3 c, float r, float nearPlane, float P00, float P11, out float4 aabb)
+{
+    aabb = 0.0;
+    if (c.z < r + nearPlane) {
+        return false;
+    }
+    float3 cr = c * r;
+    float czr2 = c.z * c.z - r * r;
+    float vx = sqrt(c.x * c.x + czr2);
+    float minx = (vx * c.x - cr.z) / (vx * c.z + cr.x);
+    float maxx = (vx * c.x + cr.z) / (vx * c.z - cr.x);
+    float vy = sqrt(c.y * c.y + czr2);
+    float miny = (vy * c.y - cr.z) / (vy * c.z + cr.y);
+    float maxy = (vy * c.y + cr.z) / (vy * c.z - cr.y);
+    aabb = float4(minx * P00, miny * P11, maxx * P00, maxy * P11);
+    aabb = aabb.xwzy * float4(0.5, -0.5, 0.5, -0.5) + 0.5; // NDC (y up) -> uv (y down)
+    return true;
+}
+
+// Hierarchical-Z occlusion: hidden if the sphere's nearest point is behind the farthest depth
+// in its screen rectangle. One sample is enough: the pyramid level is chosen so the rectangle
+// spans at most 2x2 texels, and the min-reduction sampler takes the minimum of those 4.
+// Reverse-Z: smaller depth = farther away.
+bool sphereOccluded(CullView v, float3 center, float radius)
+{
+    float3 c = mul(v.view, float4(center, 1.0)).xyz;
+    c.z = -c.z; // view space looks down -z
+    float4 aabb;
+    if (!projectSphere(c, radius, v.nearPlane, v.P00, v.P11, aabb)) {
+        return false; // touches the near plane: can't be hidden
+    }
+    float2 size = (aabb.zw - aabb.xy) * v.hizSize;
+    float level = clamp(floor(log2(max(size.x, size.y))), 0.0, float(v.hizMips - 1));
+    Texture2D<float> pyramid = gTexturesFloat[NonUniformResourceIndex(v.hizTexture)];
+    float depth = pyramid.SampleLevel(gSamplers[NonUniformResourceIndex(v.hizSampler)], (aabb.xy + aabb.zw) * 0.5, level);
+    float sphereDepth = v.nearPlane / (c.z - radius);
+    return sphereDepth < depth;
+}
 
 // Per-pixel noise in [0, 1) that changes every frame; TAA averages it away.
 // Jimenez, "Next Generation Post Processing in Call of Duty: Advanced Warfare" (2014).

@@ -56,3 +56,10 @@ Inspector edits any component, and Save/Load write `content/scenes/sandbox.scene
 Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>`,
 `--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views),
 `--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`.
+
+Benchmarking GPU-driven rendering: `--stress 64` replaces the scene with a 64 x 64 block city
+(~9.9k draws; the Scene panel's Stress button loads a 48 x 48 one). `--gpu-times` logs each render
+pass's median GPU time at exit. To isolate the culling stages, use `--no-frustum`, `--no-occlusion`,
+`--no-meshlet-culling` and `--no-mesh-shaders`. For stable numbers, add `--no-vsync` (an idle GPU
+clocks down) and `--no-async-compute` (overlapping passes inflate each other's times). Example:
+`ember_sandbox --stress 64 --no-vsync --no-async-compute --gpu-times --capture out.png --frames 1500`.

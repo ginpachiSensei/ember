@@ -11,7 +11,15 @@
 //   --capture-ui         include the editor UI in the --capture screenshot
 //   --no-validation      run Debug builds without the Vulkan validation layer
 //   --camera x,y,z,yaw,pitch   start camera (degrees)       --sun azimuth,elevation (degrees)
-//   --view <n>           debug view (0 lit, 1 base color, 2 normals, 3 roughness, 4 metallic, 5 AO, 6 shadow)
+//   --view <n>           debug view (0 lit, 1 base color, 2 normals, 3 roughness, 4 metallic, 5 AO, 6 shadow,
+//                        7 cascades, 8 SSAO, 9 lights per cluster, 10 meshlets)
+//   --no-mesh-shaders    draw with vertex shaders + indirect draws even if mesh shaders are available
+//   --no-occlusion       GPU frustum culling only (no two-pass Hi-Z occlusion culling)
+//   --no-frustum         no frustum culling        --no-meshlet-culling   no per-meshlet culling (task shader)
+//   --stress <n>         stress scene: n x n city blocks (~2.4 draws each) instead of the default scene
+//   --gpu-times          log each render pass's average GPU time at exit (frames after loading only)
+//   --no-async-compute   run light culling, shadow culling and SSAO on the graphics queue
+//   --no-vsync           present immediately; for benchmarks (with vsync an idle GPU clocks down)
 
 #include "Sandbox.h"
 
@@ -21,6 +29,7 @@
 
 #include <imgui.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -71,6 +80,22 @@ Options parseOptions(int argc, char** argv)
             options.debugView = static_cast<u32>(std::stoul(argv[++i]));
         } else if (arg == "--no-validation") {
             options.validation = false;
+        } else if (arg == "--no-mesh-shaders") {
+            options.meshShaders = false;
+        } else if (arg == "--no-occlusion") {
+            options.occlusionCulling = false;
+        } else if (arg == "--no-frustum") {
+            options.frustumCulling = false;
+        } else if (arg == "--no-meshlet-culling") {
+            options.meshletCulling = false;
+        } else if (arg == "--stress" && hasValue) {
+            options.stressGrid = static_cast<u32>(std::stoul(argv[++i]));
+        } else if (arg == "--no-vsync") {
+            options.vsync = false;
+        } else if (arg == "--no-async-compute") {
+            options.asyncCompute = false;
+        } else if (arg == "--gpu-times") {
+            options.logGpuTimes = true;
         } else {
             EMBER_LOG_WARN("Unknown argument '{}'", arg);
         }
@@ -121,6 +146,41 @@ asset::Model makeTestShapes()
     return model;
 }
 
+// The stress scene's two models: a sphere (~3k triangles, 26 meshlets) and a unit cube.
+asset::Model makeStressSphere()
+{
+    asset::Model model;
+    model.name = "Stress sphere";
+    const u32 material = asset::addMaterial(model, {.baseColorFactor = vec4(0.25f, 0.55f, 0.85f, 1.0f),
+                                                    .metallicFactor = 0.0f,
+                                                    .roughnessFactor = 0.35f});
+    model.instances.push_back({mat4(1.0f), asset::addSphereMesh(model, material, 0.5f)});
+    return model;
+}
+
+asset::Model makeStressBox()
+{
+    asset::Model model;
+    model.name = "Stress box";
+    const u32 material = asset::addMaterial(model, {.baseColorFactor = vec4(0.6f, 0.58f, 0.55f, 1.0f),
+                                                    .metallicFactor = 0.0f,
+                                                    .roughnessFactor = 0.7f});
+    model.instances.push_back({mat4(1.0f), asset::addCubeMesh(model, material, 0.5f)});
+    return model;
+}
+
+// Deterministic pseudo-random in [0, 1) per (cell, salt): the stress scene is the same every run.
+f32 cellRandom(u32 x, u32 z, u32 salt)
+{
+    u32 h = x * 0x8da6b343u ^ z * 0xd8163841u ^ salt * 0xcb1ab31fu;
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
+    h *= 0x297a2d39u;
+    h ^= h >> 15;
+    return static_cast<f32>(h >> 8) / 16777216.0f;
+}
+
 fs::path screenshotPath()
 {
     const std::time_t now = std::time(nullptr);
@@ -147,7 +207,7 @@ void syncModels(App& app)
 {
     EMBER_PROFILE_FUNCTION();
     for (auto& [guid, loaded] : app.models) {
-        loaded.usedThisFrame = guid == kTestSceneModel;
+        loaded.usedThisFrame = isBuiltInModel(guid); // built-ins stay uploaded
     }
     for (auto [entity, mesh] : app.scene.registry().view<scene::MeshRenderer>().each()) {
         if (!mesh.model.isValid()) {
@@ -159,7 +219,7 @@ void syncModels(App& app)
         }
         LoadedModel& loaded = it->second;
         loaded.usedThisFrame = true;
-        if (mesh.model == kTestSceneModel) {
+        if (isBuiltInModel(mesh.model)) {
             continue;
         }
         // New data (first load or hot reload): upload it on the transfer queue. The old copy keeps
@@ -188,6 +248,50 @@ void syncModels(App& app)
             ++it;
         }
     }
+}
+
+// Folds the newest per-pass GPU timings in: a smoothed value for the editor, and (with --gpu-times,
+// once assets are loaded) the raw samples for the log.
+void trackPassTimes(App& app, bool accumulate)
+{
+    if (app.device->gpuTimings().empty()) {
+        return;
+    }
+    for (PassTime& p : app.passTimes) {
+        p.seen = false;
+    }
+    for (const rhi::Device::GpuTiming& t : app.device->gpuTimings()) {
+        auto it = std::find_if(app.passTimes.begin(), app.passTimes.end(),
+                               [&](const PassTime& p) { return p.name == t.name && p.queue == t.queue; });
+        if (it == app.passTimes.end()) {
+            it = app.passTimes.insert(app.passTimes.end(), PassTime{t.name, t.queue, t.depth, t.ms, {}});
+        }
+        it->smoothedMs += (t.ms - it->smoothedMs) * 0.05f;
+        it->depth = t.depth;
+        it->seen = true;
+        if (accumulate) {
+            it->samples.push_back(t.ms);
+        }
+    }
+    std::erase_if(app.passTimes, [](const PassTime& p) { return !p.seen; }); // passes that went away
+}
+
+void logPassTimes(App& app)
+{
+    f64 graphics = 0.0;
+    f64 compute = 0.0;
+    EMBER_LOG_INFO("GPU time per pass (median over loaded frames):");
+    for (PassTime& p : app.passTimes) {
+        if (p.samples.empty()) {
+            continue;
+        }
+        const auto middle = p.samples.begin() + static_cast<std::ptrdiff_t>(p.samples.size() / 2);
+        std::nth_element(p.samples.begin(), middle, p.samples.end());
+        const f64 ms = *middle;
+        (p.queue == rhi::QueueType::Graphics ? graphics : compute) += p.depth == 0 ? ms : 0.0;
+        EMBER_LOG_INFO("  {:<28} {:>8.3f} ms{}", p.name, ms, p.queue == rhi::QueueType::Graphics ? "" : "  (async compute)");
+    }
+    EMBER_LOG_INFO("  sum of medians: graphics {:.3f} ms, async compute {:.3f} ms", graphics, compute);
 }
 
 void syncEnvironment(App& app)
@@ -334,6 +438,54 @@ void buildDefaultScene(App& app)
     scene.updateTransforms();
 }
 
+// A city grid for measuring GPU culling at scale: 4 m blocks, each either a building (a box of
+// random height, which hides what is behind it from street level) or three spheres. With the camera
+// in a street, frustum culling removes most draws and occlusion culling most of the rest.
+void buildStressScene(App& app, u32 grid)
+{
+    scene::Scene& scene = app.scene;
+    scene.clear();
+    app.selected = scene::kNullEntity;
+
+    const scene::Entity sun = scene.create("Sun");
+    scene.registry().emplace<scene::DirectionalLight>(sun);
+    setSunAngles(app, 35.0f, 40.0f);
+
+    constexpr f32 kBlock = 4.0f;
+    const f32 half = static_cast<f32>(grid) * kBlock * 0.5f;
+    const scene::Entity ground = scene.create("Ground");
+    scene::Transform& groundTransform = scene.registry().get<scene::Transform>(ground);
+    groundTransform.position = vec3(0.0f, -0.1f, 0.0f);
+    groundTransform.scale = vec3(2.0f * half + 8.0f, 0.2f, 2.0f * half + 8.0f);
+    scene.registry().emplace<scene::MeshRenderer>(ground, kStressBoxModel);
+
+    const scene::Entity city = scene.create("City");
+    const vec2 sphereOffsets[] = {{-0.9f, -0.9f}, {0.9f, -0.6f}, {0.0f, 0.9f}};
+    for (u32 x = 0; x < grid; ++x) {
+        for (u32 z = 0; z < grid; ++z) {
+            const vec3 center((static_cast<f32>(x) + 0.5f) * kBlock - half, 0.0f, (static_cast<f32>(z) + 0.5f) * kBlock - half);
+            if (cellRandom(x, z, 0) < 0.3f) {
+                const f32 height = 3.0f + 11.0f * cellRandom(x, z, 1);
+                const scene::Entity e = scene.create("Building", city);
+                scene::Transform& t = scene.registry().get<scene::Transform>(e);
+                t.position = center + vec3(0.0f, height * 0.5f, 0.0f);
+                t.scale = vec3(2.6f, height, 2.6f);
+                scene.registry().emplace<scene::MeshRenderer>(e, kStressBoxModel);
+                continue;
+            }
+            for (u32 s = 0; s < 3; ++s) {
+                const scene::Entity e = scene.create("Sphere", city);
+                const f32 scale = 0.6f + 0.6f * cellRandom(x, z, 2 + s);
+                scene::Transform& t = scene.registry().get<scene::Transform>(e);
+                t.position = center + vec3(sphereOffsets[s].x, 0.5f * scale, sphereOffsets[s].y);
+                t.scale = vec3(scale);
+                scene.registry().emplace<scene::MeshRenderer>(e, kStressSphereModel);
+            }
+        }
+    }
+    scene.updateTransforms();
+}
+
 } // namespace sandbox
 
 using namespace sandbox;
@@ -353,6 +505,7 @@ int main(int argc, char** argv)
     deviceDesc.window = app.window->nativeHandle();
     deviceDesc.width = app.window->width();
     deviceDesc.height = app.window->height();
+    deviceDesc.vsync = options.vsync;
 #if defined(EMBER_DEBUG)
     deviceDesc.enableValidation = options.validation;
 #endif
@@ -365,6 +518,11 @@ int main(int argc, char** argv)
         return 1;
     }
     app.renderer->settings().debugView = static_cast<render::DebugView>(options.debugView);
+    app.renderer->settings().meshShaders = options.meshShaders;
+    app.renderer->settings().occlusionCulling = options.occlusionCulling;
+    app.renderer->settings().frustumCulling = options.frustumCulling;
+    app.renderer->settings().meshletCulling = options.meshletCulling;
+    app.renderer->settings().asyncCompute = options.asyncCompute;
 
     app.jobs = std::make_unique<JobSystem>();
     app.assets = std::make_unique<asset::AssetManager>(
@@ -387,8 +545,12 @@ int main(int argc, char** argv)
     {
         const render::ModelHandle shapes = app.renderer->uploadModel(makeTestShapes());
         app.models[kTestSceneModel] = LoadedModel{shapes, 1, true};
+        app.models[kStressSphereModel] = LoadedModel{app.renderer->uploadModel(makeStressSphere()), 1, true};
+        app.models[kStressBoxModel] = LoadedModel{app.renderer->uploadModel(makeStressBox()), 1, true};
     }
-    if (!(fs::exists(options.scenePath) && options.capture.empty() && app.scene.loadFile(options.scenePath))) {
+    if (options.stressGrid > 0) {
+        buildStressScene(app, options.stressGrid);
+    } else if (!(fs::exists(options.scenePath) && options.capture.empty() && app.scene.loadFile(options.scenePath))) {
         buildDefaultScene(app); // automated captures always use the default scene
     }
     if (options.sun) {
@@ -403,6 +565,12 @@ int main(int argc, char** argv)
     render::Camera& camera = app.renderScene.camera;
     camera.position = vec3(0.0f, 1.6f, 4.5f);
     camera.pitch = glm::radians(-10.0f);
+    if (options.stressGrid > 0) {
+        // At street level at the edge of the city, looking down a street.
+        camera.position = vec3(options.stressGrid % 2 == 0 ? 0.0f : 2.0f, 1.7f, static_cast<f32>(options.stressGrid) * 2.0f + 4.0f);
+        camera.pitch = 0.0f;
+        app.fly.speed = 15.0f;
+    }
     if (options.camera) {
         const auto& c = *options.camera;
         camera.position = vec3(c[0], c[1], c[2]);
@@ -441,6 +609,7 @@ int main(int argc, char** argv)
         syncModels(app);
         syncEnvironment(app);
         extractRenderScene(app);
+        trackPassTimes(app, options.logGpuTimes && readyFrames > 0);
 
         app.device->beginImGuiFrame();
         app.window->beginImGuiFrame();
@@ -476,6 +645,9 @@ int main(int argc, char** argv)
 
     app.device->waitIdle();
     app.renderer->finishCapture();
+    if (options.logGpuTimes) {
+        logPassTimes(app);
+    }
     for (auto& [guid, loaded] : app.models) {
         app.renderer->destroyModel(loaded.handle);
         app.renderer->destroyModel(loaded.pending);

@@ -144,6 +144,7 @@ struct FeatureChain {
         v12.storageBuffer8BitAccess = VK_TRUE;
         v12.vulkanMemoryModel = VK_TRUE;
         v12.vulkanMemoryModelDeviceScope = VK_TRUE;
+        v12.hostQueryReset = VK_TRUE; // GPU timer queries are reset from the CPU
         v13.dynamicRendering = VK_TRUE;
         v13.synchronization2 = VK_TRUE;
         v13.maintenance4 = VK_TRUE;
@@ -182,6 +183,7 @@ struct FeatureChain {
         EMBER_CHECK_FEATURE(v12.drawIndirectCount)
         EMBER_CHECK_FEATURE(v12.shaderFloat16)
         EMBER_CHECK_FEATURE(v12.storageBuffer8BitAccess)
+        EMBER_CHECK_FEATURE(v12.hostQueryReset)
         EMBER_CHECK_FEATURE(v12.vulkanMemoryModel)
         EMBER_CHECK_FEATURE(v12.vulkanMemoryModelDeviceScope)
         EMBER_CHECK_FEATURE(v13.dynamicRendering)
@@ -490,17 +492,35 @@ bool Device::Impl::createDevice()
         queueInfos.push_back(info);
     }
 
-    FeatureChain features;
-    features.request();
+    FeatureChain chain;
+    chain.request();
 
-    const char* extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+
+    // Optional: mesh shaders (task + mesh stages). Without them the renderer uses indirect draws.
+    VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (hasDeviceExtension(gpu, VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+        VkPhysicalDeviceMeshShaderFeaturesEXT supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supported;
+        vkGetPhysicalDeviceFeatures2(gpu, &query);
+        if (supported.taskShader && supported.meshShader) {
+            meshFeatures.taskShader = VK_TRUE;
+            meshFeatures.meshShader = VK_TRUE;
+            chain.v13.pNext = &meshFeatures;
+            extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+            features.meshShaders = true;
+            shaderStages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+        }
+    }
+    EMBER_LOG_INFO("Mesh shaders: {}", features.meshShaders ? "yes" : "no (indirect draws instead)");
 
     VkDeviceCreateInfo createInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    createInfo.pNext = &features.core;
+    createInfo.pNext = &chain.core;
     createInfo.queueCreateInfoCount = static_cast<u32>(queueInfos.size());
     createInfo.pQueueCreateInfos = queueInfos.data();
-    createInfo.enabledExtensionCount = 1;
-    createInfo.ppEnabledExtensionNames = extensions;
+    createInfo.enabledExtensionCount = static_cast<u32>(extensions.size());
+    createInfo.ppEnabledExtensionNames = extensions.data();
 
     const VkResult result = vkCreateDevice(gpu, &createInfo, nullptr, &device);
     if (result != VK_SUCCESS) {
@@ -606,6 +626,23 @@ void Device::Impl::createFrames()
         }
         VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         EMBER_VK_CHECK(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frame.imageAvailable));
+
+        VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        queryInfo.queryCount = kMaxTimestamps;
+        EMBER_VK_CHECK(vkCreateQueryPool(device, &queryInfo, nullptr, &frame.timestamps));
+        vkResetQueryPool(device, frame.timestamps, 0, kMaxTimestamps);
+    }
+
+    // Timestamps: ticks * period = nanoseconds; each queue family has its own number of valid bits.
+    timestampPeriodNs = gpuProperties.limits.timestampPeriod;
+    u32 familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, families.data());
+    for (u32 q = 0; q < kFrameQueues; ++q) {
+        const u32 bits = families[queues[q].family].timestampValidBits;
+        timestampMask[q] = bits == 0 ? 0 : bits >= 64 ? ~u64(0) : (u64(1) << bits) - 1;
     }
 
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -657,6 +694,8 @@ CommandList* Device::Impl::beginList(QueueType type)
     impl.queue = type;
     impl.imageBarriers.clear();
     impl.bufferBarriers.clear();
+    impl.frameList = true;
+    impl.openTimers.clear();
 
     VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -899,6 +938,7 @@ void Device::Impl::shutdown()
         runPendingDeletes(true);
         for (FrameData& frame : frames) {
             vkDestroySemaphore(device, frame.imageAvailable, nullptr);
+            vkDestroyQueryPool(device, frame.timestamps, nullptr);
             for (QueueFrame& qf : frame.queues) {
                 vkDestroyCommandPool(device, qf.pool, nullptr); // also frees its command buffers
             }
@@ -1001,6 +1041,7 @@ CommandList* Device::beginFrame()
         }
     }
     d.completedFrame = std::max(d.completedFrame, frame.frameNumber);
+    d.collectTimings(frame);
     d.runPendingDeletes(false);
     d.recycleTransfers();
 
@@ -1127,6 +1168,32 @@ Device::FrameStats Device::lastFrameStats() const
     return m_impl->lastStats;
 }
 
+const std::vector<Device::GpuTiming>& Device::gpuTimings() const
+{
+    return m_impl->timings;
+}
+
+// Called once the GPU finished the frame slot: every query written in it is available.
+void Device::Impl::collectTimings(FrameData& frame)
+{
+    if (frame.queriesUsed == 0) {
+        return;
+    }
+    u64 stamps[kMaxTimestamps];
+    const VkResult result = vkGetQueryPoolResults(device, frame.timestamps, 0, frame.queriesUsed, sizeof(stamps), stamps,
+                                                  sizeof(u64), VK_QUERY_RESULT_64_BIT);
+    if (result == VK_SUCCESS) {
+        timings.clear();
+        for (const GpuTimer& t : frame.timers) {
+            const u64 ticks = (stamps[t.query + 1] - stamps[t.query]) & timestampMask[static_cast<u32>(t.queue)];
+            timings.push_back({t.name, t.queue, t.depth, static_cast<f32>(static_cast<f64>(ticks) * timestampPeriodNs * 1e-6)});
+        }
+    }
+    vkResetQueryPool(device, frame.timestamps, 0, frame.queriesUsed);
+    frame.queriesUsed = 0;
+    frame.timers.clear();
+}
+
 void Device::immediateSubmit(const std::function<void(CommandList&)>& record)
 {
     EMBER_PROFILE_FUNCTION();
@@ -1191,6 +1258,11 @@ void Device::waitIdle()
 const char* Device::gpuName() const
 {
     return m_impl->gpuProperties.deviceName;
+}
+
+const Device::Features& Device::features() const
+{
+    return m_impl->features;
 }
 
 Device::MemoryUsage Device::gpuMemory() const

@@ -144,6 +144,9 @@ inline u32 mipCount(u32 width, u32 height)
 enum class Filter : u8 { Nearest, Linear };
 enum class AddressMode : u8 { Repeat, ClampToEdge, MirroredRepeat };
 enum class CompareOp : u8 { Never, Less, LessEqual, Greater, GreaterEqual, Equal, Always };
+// How a filtered sample combines the texels it covers: a weighted average (normal filtering), or
+// their minimum / maximum (e.g. building a depth pyramid in one sample per 2x2 block).
+enum class SamplerReduction : u8 { WeightedAverage, Min, Max };
 
 struct SamplerDesc {
     Filter filter = Filter::Linear; // min, mag and mip filter
@@ -151,6 +154,7 @@ struct SamplerDesc {
     f32 maxAnisotropy = 0.0f; // 0 = off
     bool compare = false;     // depth comparison sampler (hardware PCF for shadow maps)
     CompareOp compareOp = CompareOp::Less;
+    SamplerReduction reduction = SamplerReduction::WeightedAverage;
 };
 
 // What a resource is used for next. Barriers move a resource between states;
@@ -182,8 +186,13 @@ enum class CullMode : u8 { None, Back, Front };
 enum class Topology : u8 { TriangleList, LineList };
 enum class BlendMode : u8 { Opaque, Alpha, Additive };
 
+// Either a vertex shader, or mesh shading: an optional task shader (decides which meshlets to draw)
+// and a mesh shader (outputs their vertices and triangles). Mesh shading needs
+// Device::features().meshShaders.
 struct GraphicsPipelineDesc {
     ShaderModuleDesc vertex;
+    ShaderModuleDesc task;
+    ShaderModuleDesc mesh;     // set = mesh shading pipeline (vertex is ignored)
     ShaderModuleDesc fragment; // empty spirv = depth-only pipeline
     Format colorFormats[kMaxColorAttachments] = {};
     u32 colorCount = 0;
@@ -229,6 +238,23 @@ struct RenderingDesc {
     DepthAttachment depth; // invalid texture = no depth
     // Move the attachments into attachment state first. The render graph does its own barriers.
     bool autoBarriers = true;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Indirect arguments (written into buffers by the GPU, e.g. by a culling shader)
+// ---------------------------------------------------------------------------------------------
+
+struct DrawIndirectCommand {
+    u32 vertexCount;
+    u32 instanceCount;
+    u32 firstVertex;
+    u32 firstInstance;
+};
+
+struct DrawMeshTasksIndirectCommand {
+    u32 groupCountX;
+    u32 groupCountY;
+    u32 groupCountZ;
 };
 
 // ---------------------------------------------------------------------------------------------
