@@ -41,7 +41,7 @@ ctest --preset debug            # unit tests
 Optional sample assets (the Damaged Helmet glTF and a CC0 sky HDR), not stored in git:
 
 ```powershell
-.	oolsetch-sample-content.ps1
+.fetch-sample-content.ps1
 ```
 
 Building also cooks `content/` into `build/cooked/` (the `ember_cook` target). New source files get a
