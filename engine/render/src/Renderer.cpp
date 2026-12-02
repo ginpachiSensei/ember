@@ -1,8 +1,10 @@
 #include "ember/render/Renderer.h"
+#include "ember/render/RenderGraph.h"
 
 #include "GpuTypes.h"
 #include "ShaderLibrary.h"
 
+#include "ember/asset/Cooked.h"
 #include "ember/asset/Model.h"
 #include "ember/core/Assert.h"
 #include "ember/core/Log.h"
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <unordered_map>
 
 namespace ember::render {
 
@@ -47,17 +50,30 @@ namespace {
 constexpr Format kHdrFormat = Format::RGBA16Float;
 constexpr Format kDepthFormat = Format::D32Float;
 constexpr Format kShadowFormat = Format::D32Float;
+constexpr Format kVelocityFormat = Format::RG16Float;
+constexpr Format kViewDepthFormat = Format::R32Float;
+constexpr Format kAoFormat = Format::R16Float;
 constexpr u32 kEnvironmentSize = 512;
 constexpr u32 kIrradianceSize = 32;
 constexpr u32 kPrefilterSize = 256;
 constexpr u32 kPrefilterMips = 6; // 256 .. 8; roughness 0 .. 1
 constexpr u32 kBrdfLutSize = 256;
 
+// Clustered lighting: 16x9 screen tiles x 24 depth slices, up to 63 lights per cluster.
+constexpr uvec3 kClusterGrid{16, 9, 24};
+constexpr u32 kClusterCount = kClusterGrid.x * kClusterGrid.y * kClusterGrid.z;
+constexpr u32 kClusterStride = 64; // a count, then up to 63 light indices
+constexpr f32 kClusterFar = 100.0f; // the last slice reaches to infinity
+constexpr u32 kMaxLights = 1024;
+constexpr u32 kBloomMips = 6;
+
 struct GpuPrimitive {
     u32 firstIndex;
     u32 indexCount;
     u32 firstVertex;
     u32 material;
+    vec3 boundsMin; // object space, for culling
+    vec3 boundsMax;
 };
 
 struct GpuModel {
@@ -71,18 +87,25 @@ struct GpuModel {
     std::vector<u32> materialFlags;
     vec3 boundsMin{0.0f};
     vec3 boundsMax{0.0f};
+    SyncPoint upload;      // the transfer-queue copy of its data
+    bool resident = false; // upload finished: safe to draw
 };
 
-// One mesh primitive to draw this frame. The list is built once and used by every pass.
+// One mesh primitive to draw this frame. The list is built once; each view (camera, shadow cascade)
+// keeps the indices of the items it can see.
 struct DrawItem {
     const GpuModel* model;
     const GpuPrimitive* primitive;
-    mat4 world;
+    u32 instance; // index into this frame's DrawInstance buffer
+    vec4 sphere;  // world-space bounding sphere (center, radius)
 };
 
 struct Pipelines {
     PipelineHandle meshOpaque;
     PipelineHandle meshDoubleSided;
+    PipelineHandle depthOpaque;
+    PipelineHandle depthTwoSided;
+    PipelineHandle depthMasked;
     PipelineHandle shadowOpaque;
     PipelineHandle shadowMasked;
     PipelineHandle sky;
@@ -92,11 +115,85 @@ struct Pipelines {
     PipelineHandle iblIrradiance;
     PipelineHandle iblPrefilter;
     PipelineHandle iblBrdfLut;
+    PipelineHandle iblDownsample;
+    PipelineHandle cullLights;
+    PipelineHandle viewDepth;
+    PipelineHandle ssao;
+    PipelineHandle ssaoBlur;
+    PipelineHandle taa;
+    PipelineHandle bloomDown;
+    PipelineHandle bloomUp;
+    PipelineHandle exposure;
+
+    auto all()
+    {
+        return std::array{&meshOpaque,  &meshDoubleSided, &depthOpaque,    &depthTwoSided,    &depthMasked,
+                          &shadowOpaque, &shadowMasked,   &sky,            &tonemap,          &iblProceduralSky,
+                          &iblEquirect,  &iblIrradiance,  &iblPrefilter,   &iblBrdfLut,       &iblDownsample,
+                          &cullLights,   &viewDepth,      &ssao,           &ssaoBlur,         &taa,
+                          &bloomDown,    &bloomUp,        &exposure};
+    }
 };
 
 u32 groups(u32 size)
 {
     return (size + 7) / 8;
+}
+
+// Low-discrepancy sequence for the TAA jitter: well spread sub-pixel offsets.
+f32 halton(u32 index, u32 base)
+{
+    f32 f = 1.0f;
+    f32 result = 0.0f;
+    while (index > 0) {
+        f /= static_cast<f32>(base);
+        result += f * static_cast<f32>(index % base);
+        index /= base;
+    }
+    return result;
+}
+
+// The side and near planes of a view frustum (a point p is inside when dot(plane.xyz, p) + plane.w >= 0).
+// Gribb & Hartmann's method: each plane is a sum/difference of rows of the view-projection matrix.
+// Reverse-Z: the near plane is z <= w; the far plane is at infinity, so there is none.
+std::array<vec4, 5> frustumPlanes(const mat4& m)
+{
+    auto row = [&](int i) { return vec4(m[0][i], m[1][i], m[2][i], m[3][i]); };
+    std::array<vec4, 5> planes = {row(3) + row(0), row(3) - row(0), row(3) + row(1), row(3) - row(1), row(3) - row(2)};
+    for (vec4& p : planes) {
+        p /= glm::length(vec3(p));
+    }
+    return planes;
+}
+
+bool sphereVisible(const std::array<vec4, 5>& planes, const vec4& sphere)
+{
+    for (const vec4& p : planes) {
+        if (glm::dot(vec3(p), vec3(sphere)) + p.w < -sphere.w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+gpu::DrawPush makeDrawPush(Device& device, const DrawItem& item, u64 frame, u64 instances, u32 cascade = 0)
+{
+    gpu::DrawPush push{};
+    push.frame = frame;
+    push.vertices = device.deviceAddress(item.model->vertices);
+    push.materials = device.deviceAddress(item.model->materials);
+    push.instances = instances;
+    push.materialIndex = item.primitive->material;
+    push.instanceIndex = item.instance;
+    push.cascade = cascade;
+    return push;
+}
+
+void drawItem(CommandList& cmd, const DrawItem& item)
+{
+    const GpuPrimitive& prim = *item.primitive;
+    cmd.bindIndexBuffer(item.model->indices);
+    cmd.drawIndexed(prim.indexCount, 1, prim.firstIndex, static_cast<i32>(prim.firstVertex));
 }
 
 } // namespace
@@ -121,14 +218,8 @@ struct Renderer::Impl {
     TextureHandle flatNormalTexture;
     TextureHandle blackTexture;
 
-    // Screen-sized targets, recreated when the backbuffer size changes.
-    TextureHandle hdrTarget;
-    TextureHandle depthTarget;
-    u32 targetWidth = 0;
-    u32 targetHeight = 0;
-
-    TextureHandle shadowMap;
-    u32 shadowMapSize = 0;
+    // Screen-sized targets and the shadow atlas are transient: the render graph creates them each frame.
+    RenderGraph graph;
 
     // Image-based lighting.
     TextureHandle environment; // radiance cube the sky and the filters read
@@ -140,7 +231,25 @@ struct Renderer::Impl {
     bool brdfLutDirty = true;
     vec3 bakedSunDirection{0.0f};
 
+    // State carried from frame to frame.
+    std::array<TextureHandle, 2> history; // TAA: last frame's output and this frame's, swapped each frame
+    u32 historyIndex = 0;
+    u32 historyWidth = 0;
+    u32 historyHeight = 0;
+    bool historyValid = false;
+    TextureHandle exposure; // 1x1: the adapted auto exposure
+    bool exposureReset = true;
+    mat4 prevViewProj{1.0f};
+    bool hasPrevViewProj = false;
+    u64 frameCounter = 0;
+    std::unordered_map<u64, mat4> prevTransforms; // RenderInstance::id -> last frame's transform
+    std::unordered_map<u64, mat4> currentTransforms;
+
+    // Per frame-in-flight CPU-written buffers.
     std::array<BufferHandle, kFramesInFlight> frameBuffers;
+    std::array<BufferHandle, kFramesInFlight> lightBuffers;
+    std::array<BufferHandle, kFramesInFlight> instanceBuffers;
+    std::array<u32, kFramesInFlight> instanceCapacity{};
 
     std::filesystem::path capturePath;
     BufferHandle captureBuffer;
@@ -150,10 +259,12 @@ struct Renderer::Impl {
 
     std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastShaderPoll = startTime;
+    std::chrono::steady_clock::time_point lastRender = startTime;
 
     Impl(Device& d, std::filesystem::path binaryDir, std::filesystem::path sourceDir)
         : device(d)
         , shaders(std::move(binaryDir), std::move(sourceDir))
+        , graph(&d)
     {
     }
 
@@ -161,14 +272,15 @@ struct Renderer::Impl {
     void shutdown();
     bool createPipelines();
     void destroyPipelines(Pipelines& p);
-    void ensureTargets();
-    void ensureShadowMap();
-    void bakeEnvironment(const vec3& sunDirection);
+    void addEnvironmentPasses(const vec3& sunDirection, RGTexture env, RGTexture irr, RGTexture pre, RGTexture lut);
+    void promoteUploads();
+    void ensureHistory(u32 width, u32 height);
+    BufferHandle instanceBuffer(u32 count);
     TextureHandle createSolidTexture(u32 rgba, const char* name);
     void writeCapture();
 
-    // Per-frame scratch memory: the draw list lives here and is thrown away next frame.
-    FrameAllocator frameMemory{2 * 1024 * 1024};
+    // Per-frame scratch memory: the draw lists live here and are thrown away next frame.
+    FrameAllocator frameMemory{4 * 1024 * 1024};
     std::span<DrawItem> buildDrawList(const RenderScene& scene);
 };
 
@@ -201,7 +313,7 @@ void Renderer::Impl::init()
                                         .mipLevels = mipCount(kEnvironmentSize, kEnvironmentSize),
                                         .type = TextureType::TextureCube,
                                         .format = Format::RGBA16Float,
-                                        .usage = cubeUsage | TextureUsage::TransferSrc | TextureUsage::TransferDst,
+                                        .usage = cubeUsage,
                                         .debugName = "Environment"});
     irradiance = device.createTexture({.width = kIrradianceSize,
                                        .height = kIrradianceSize,
@@ -221,10 +333,19 @@ void Renderer::Impl::init()
                                     .format = Format::RGBA16Float,
                                     .usage = TextureUsage::Sampled | TextureUsage::Storage,
                                     .debugName = "BRDF LUT"});
+    exposure = device.createTexture({.format = Format::R32Float,
+                                     .usage = TextureUsage::Sampled | TextureUsage::Storage,
+                                     .debugName = "Exposure"});
 
     for (BufferHandle& buffer : frameBuffers) {
         buffer = device.createBuffer(
             {.size = sizeof(gpu::FrameData), .usage = BufferUsage::Storage, .memory = MemoryType::Upload, .debugName = "Frame data"});
+    }
+    for (BufferHandle& buffer : lightBuffers) {
+        buffer = device.createBuffer({.size = kMaxLights * sizeof(gpu::Light),
+                                      .usage = BufferUsage::Storage,
+                                      .memory = MemoryType::Upload,
+                                      .debugName = "Lights"});
     }
 
     createPipelines();
@@ -245,14 +366,49 @@ void Renderer::Impl::shutdown()
         }
     });
     destroyPipelines(pipelines);
-    for (BufferHandle buffer : frameBuffers) {
-        device.destroyBuffer(buffer);
+    for (auto* buffers : {&frameBuffers, &lightBuffers, &instanceBuffers}) {
+        for (BufferHandle buffer : *buffers) {
+            device.destroyBuffer(buffer);
+        }
     }
-    for (TextureHandle texture : {whiteTexture, blackTexture, flatNormalTexture, hdrTarget, depthTarget, shadowMap,
-                                  environment, irradiance, prefiltered, brdfLut, equirect}) {
+    for (TextureHandle texture : {whiteTexture, blackTexture, flatNormalTexture, environment, irradiance, prefiltered,
+                                  brdfLut, equirect, exposure, history[0], history[1]}) {
         device.destroyTexture(texture);
     }
     device.destroyBuffer(captureBuffer);
+}
+
+void Renderer::Impl::ensureHistory(u32 width, u32 height)
+{
+    if (width == historyWidth && height == historyHeight && history[0].isValid()) {
+        return;
+    }
+    for (TextureHandle& texture : history) {
+        device.destroyTexture(texture);
+        texture = device.createTexture({.width = width,
+                                        .height = height,
+                                        .format = kHdrFormat,
+                                        .usage = TextureUsage::Sampled | TextureUsage::Storage,
+                                        .debugName = "TAA history"});
+    }
+    historyWidth = width;
+    historyHeight = height;
+    historyValid = false;
+}
+
+// This frame slot's DrawInstance buffer, grown (by half again) when there are more draws than fit.
+BufferHandle Renderer::Impl::instanceBuffer(u32 count)
+{
+    const u32 slot = device.frameIndex();
+    if (count > instanceCapacity[slot] || !instanceBuffers[slot].isValid()) {
+        device.destroyBuffer(instanceBuffers[slot]);
+        instanceCapacity[slot] = std::max(count + count / 2, 256u);
+        instanceBuffers[slot] = device.createBuffer({.size = instanceCapacity[slot] * sizeof(gpu::DrawInstance),
+                                                     .usage = BufferUsage::Storage,
+                                                     .memory = MemoryType::Upload,
+                                                     .debugName = "Draw instances"});
+    }
+    return instanceBuffers[slot];
 }
 
 bool Renderer::Impl::createPipelines()
@@ -262,27 +418,54 @@ bool Renderer::Impl::createPipelines()
     const std::vector<u32>& sky = shaders.get("sky");
     const std::vector<u32>& tonemap = shaders.get("tonemap");
     const std::vector<u32>& ibl = shaders.get("ibl");
-    if (mesh.empty() || sky.empty() || tonemap.empty() || ibl.empty()) {
-        return false;
+    const std::vector<u32>& lighting = shaders.get("lighting");
+    const std::vector<u32>& ssao = shaders.get("ssao");
+    const std::vector<u32>& taa = shaders.get("taa");
+    const std::vector<u32>& bloom = shaders.get("bloom");
+    const std::vector<u32>& exposureShader = shaders.get("exposure");
+    for (const std::vector<u32>* code : {&mesh, &sky, &tonemap, &ibl, &lighting, &ssao, &taa, &bloom, &exposureShader}) {
+        if (code->empty()) {
+            return false;
+        }
     }
 
     Pipelines p;
     {
+        // Main pass: depth is already in the buffer (prepass), so test GreaterEqual and don't write.
+        // Each pixel is shaded once, by the surface that won the prepass.
         GraphicsPipelineDesc desc;
         desc.vertex = {mesh, "vsMain"};
         desc.fragment = {mesh, "psMain"};
         desc.colorFormats[0] = kHdrFormat;
-        desc.colorCount = 1;
+        desc.colorFormats[1] = kVelocityFormat;
+        desc.colorCount = 2;
         desc.depthFormat = kDepthFormat;
         desc.depthTest = true;
-        desc.depthWrite = true;
-        desc.depthCompare = CompareOp::Greater;
+        desc.depthWrite = false;
+        desc.depthCompare = CompareOp::GreaterEqual;
         desc.cull = CullMode::Back;
         desc.debugName = "Mesh";
         p.meshOpaque = device.createGraphicsPipeline(desc);
         desc.cull = CullMode::None;
         desc.debugName = "Mesh (double-sided)";
         p.meshDoubleSided = device.createGraphicsPipeline(desc);
+    }
+    {
+        GraphicsPipelineDesc desc;
+        desc.vertex = {mesh, "vsDepth"};
+        desc.depthFormat = kDepthFormat;
+        desc.depthTest = true;
+        desc.depthWrite = true;
+        desc.depthCompare = CompareOp::Greater; // reverse-Z
+        desc.cull = CullMode::Back;
+        desc.debugName = "Depth prepass";
+        p.depthOpaque = device.createGraphicsPipeline(desc);
+        desc.cull = CullMode::None;
+        desc.debugName = "Depth prepass (double-sided)";
+        p.depthTwoSided = device.createGraphicsPipeline(desc);
+        desc.fragment = {mesh, "psDepthMasked"};
+        desc.debugName = "Depth prepass (alpha mask)";
+        p.depthMasked = device.createGraphicsPipeline(desc);
     }
     {
         GraphicsPipelineDesc desc;
@@ -297,7 +480,7 @@ bool Renderer::Impl::createPipelines()
         desc.depthBiasSlope = settings.shadowBiasSlope;
         desc.debugName = "Shadow";
         p.shadowOpaque = device.createGraphicsPipeline(desc);
-        desc.fragment = {mesh, "psShadowMasked"};
+        desc.fragment = {mesh, "psDepthMasked"};
         desc.debugName = "Shadow (alpha mask)";
         p.shadowMasked = device.createGraphicsPipeline(desc);
     }
@@ -306,7 +489,8 @@ bool Renderer::Impl::createPipelines()
         desc.vertex = {sky, "vsMain"};
         desc.fragment = {sky, "psMain"};
         desc.colorFormats[0] = kHdrFormat;
-        desc.colorCount = 1;
+        desc.colorFormats[1] = kVelocityFormat;
+        desc.colorCount = 2;
         desc.depthFormat = kDepthFormat;
         desc.depthTest = true;
         desc.depthWrite = false;
@@ -330,10 +514,18 @@ bool Renderer::Impl::createPipelines()
     p.iblIrradiance = device.createComputePipeline({{ibl, "csIrradiance"}, "IBL irradiance"});
     p.iblPrefilter = device.createComputePipeline({{ibl, "csPrefilter"}, "IBL prefilter"});
     p.iblBrdfLut = device.createComputePipeline({{ibl, "csBrdfLut"}, "IBL BRDF LUT"});
+    p.iblDownsample = device.createComputePipeline({{ibl, "csDownsampleCube"}, "IBL downsample cube"});
+    p.cullLights = device.createComputePipeline({{lighting, "csCullLights"}, "Light culling"});
+    p.viewDepth = device.createComputePipeline({{ssao, "csViewDepth"}, "View depth"});
+    p.ssao = device.createComputePipeline({{ssao, "csSsao"}, "SSAO"});
+    p.ssaoBlur = device.createComputePipeline({{ssao, "csSsaoBlur"}, "SSAO blur"});
+    p.taa = device.createComputePipeline({{taa, "csTaa"}, "TAA"});
+    p.bloomDown = device.createComputePipeline({{bloom, "csDownsample"}, "Bloom downsample"});
+    p.bloomUp = device.createComputePipeline({{bloom, "csUpsample"}, "Bloom upsample"});
+    p.exposure = device.createComputePipeline({{exposureShader, "csExposure"}, "Auto exposure"});
 
-    const PipelineHandle all[] = {p.meshOpaque, p.meshDoubleSided, p.shadowOpaque, p.shadowMasked, p.sky, p.tonemap,
-                                  p.iblProceduralSky, p.iblEquirect, p.iblIrradiance, p.iblPrefilter, p.iblBrdfLut};
-    const bool ok = std::all_of(std::begin(all), std::end(all), [](PipelineHandle h) { return h.isValid(); });
+    const auto all = p.all();
+    const bool ok = std::all_of(all.begin(), all.end(), [](PipelineHandle* h) { return h->isValid(); });
     if (!ok) {
         EMBER_LOG_ERROR("Some pipelines failed to build; keeping the previous ones");
         destroyPipelines(p);
@@ -348,125 +540,127 @@ bool Renderer::Impl::createPipelines()
 
 void Renderer::Impl::destroyPipelines(Pipelines& p)
 {
-    for (PipelineHandle* h : {&p.meshOpaque, &p.meshDoubleSided, &p.shadowOpaque, &p.shadowMasked, &p.sky, &p.tonemap,
-                              &p.iblProceduralSky, &p.iblEquirect, &p.iblIrradiance, &p.iblPrefilter, &p.iblBrdfLut}) {
+    for (PipelineHandle* h : p.all()) {
         device.destroyPipeline(*h);
         *h = {};
     }
 }
 
-void Renderer::Impl::ensureTargets()
+// The image-based lighting bake, as render graph passes on the async compute queue. They overlap the
+// shadow pass; the main pass (which reads the results) waits for them with a semaphore.
+void Renderer::Impl::addEnvironmentPasses(const vec3& sunDirection, RGTexture env, RGTexture irr, RGTexture pre,
+                                          RGTexture lut)
 {
-    const u32 width = device.backbufferWidth();
-    const u32 height = device.backbufferHeight();
-    if (width == targetWidth && height == targetHeight && hdrTarget.isValid()) {
-        return;
-    }
-    device.destroyTexture(hdrTarget);
-    device.destroyTexture(depthTarget);
-    hdrTarget = device.createTexture({.width = width,
-                                      .height = height,
-                                      .format = kHdrFormat,
-                                      .usage = TextureUsage::ColorAttachment | TextureUsage::Sampled,
-                                      .debugName = "HDR color"});
-    depthTarget = device.createTexture({.width = width,
-                                        .height = height,
-                                        .format = kDepthFormat,
-                                        .usage = TextureUsage::DepthAttachment | TextureUsage::Sampled,
-                                        .debugName = "Depth"});
-    targetWidth = width;
-    targetHeight = height;
-}
-
-void Renderer::Impl::ensureShadowMap()
-{
-    const u32 size = std::clamp(settings.shadowMapSize, 256u, 8192u);
-    if (size == shadowMapSize && shadowMap.isValid()) {
-        return;
-    }
-    device.destroyTexture(shadowMap);
-    shadowMap = device.createTexture({.width = size,
-                                      .height = size,
-                                      .format = kShadowFormat,
-                                      .usage = TextureUsage::DepthAttachment | TextureUsage::Sampled,
-                                      .debugName = "Shadow map"});
-    shadowMapSize = size;
-}
-
-void Renderer::Impl::bakeEnvironment(const vec3& sunDirection)
-{
-    EMBER_PROFILE_FUNCTION();
-    const auto start = std::chrono::steady_clock::now();
+    Impl* r = this;
     const u32 clamp = device.bindlessIndex(clampSampler);
 
     if (brdfLutDirty) {
-        device.immediateSubmit([&](CommandList& cmd) {
-            cmd.barrier(brdfLut, ResourceState::ShaderReadWrite);
-            cmd.bindPipeline(pipelines.iblBrdfLut);
-            gpu::IblPush push{};
-            push.target = device.storageIndex(brdfLut);
-            push.size = kBrdfLutSize;
-            cmd.pushConstants(push);
-            cmd.dispatch(groups(kBrdfLutSize), groups(kBrdfLutSize));
-            cmd.barrier(brdfLut, ResourceState::ShaderRead);
-        });
+        graph.addPass("IBL: BRDF LUT", RGQueue::AsyncCompute, [&](RGBuilder& b) { b.write(lut); },
+                      [r, lut](RGContext& ctx) {
+                          ctx.cmd.bindPipeline(r->pipelines.iblBrdfLut);
+                          gpu::IblPush push{};
+                          push.target = ctx.storageIndex(lut);
+                          push.size = kBrdfLutSize;
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(kBrdfLutSize), groups(kBrdfLutSize));
+                      });
         brdfLutDirty = false;
     }
 
     // 1. Environment radiance, mip 0: either the procedural sky or the HDR image.
-    device.immediateSubmit([&](CommandList& cmd) {
-        cmd.barrier(environment, ResourceState::ShaderReadWrite);
-        gpu::IblPush push{};
-        push.target = device.storageIndex(environment, 0);
-        push.sampler = clamp;
-        push.size = kEnvironmentSize;
-        push.sunDirection = glm::normalize(sunDirection);
-        if (equirect.isValid()) {
-            cmd.bindPipeline(pipelines.iblEquirect);
-            push.source = device.bindlessIndex(equirect);
-        } else {
-            cmd.bindPipeline(pipelines.iblProceduralSky);
-        }
-        cmd.pushConstants(push);
-        cmd.dispatch(groups(kEnvironmentSize), groups(kEnvironmentSize), 6);
-        cmd.barrier(environment, ResourceState::ShaderRead);
-    });
+    const RGTexture source = equirect.isValid() ? graph.importTexture("Equirect HDR", equirect) : RGTexture{};
+    const vec3 sun = glm::normalize(sunDirection);
+    graph.addPass("IBL: environment", RGQueue::AsyncCompute,
+                  [&](RGBuilder& b) {
+                      if (source.isValid()) {
+                          b.read(source);
+                      }
+                      b.write(env);
+                  },
+                  [r, env, source, clamp, sun](RGContext& ctx) {
+                      gpu::IblPush push{};
+                      push.target = ctx.storageIndex(env, 0);
+                      push.sampler = clamp;
+                      push.size = kEnvironmentSize;
+                      push.sunDirection = sun;
+                      if (source.isValid()) {
+                          ctx.cmd.bindPipeline(r->pipelines.iblEquirect);
+                          push.source = ctx.sampledIndex(source);
+                      } else {
+                          ctx.cmd.bindPipeline(r->pipelines.iblProceduralSky);
+                      }
+                      ctx.cmd.pushConstants(push);
+                      ctx.cmd.dispatch(groups(kEnvironmentSize), groups(kEnvironmentSize), 6);
+                  });
+
     // 2. Blurred mips, so the filters below can read pre-averaged light (fewer samples, no fireflies).
-    device.generateMips(environment);
+    graph.addPass("IBL: environment mips", RGQueue::AsyncCompute, [&](RGBuilder& b) { b.write(env); },
+                  [r, env](RGContext& ctx) {
+                      ctx.cmd.bindPipeline(r->pipelines.iblDownsample);
+                      const u32 mips = mipCount(kEnvironmentSize, kEnvironmentSize);
+                      for (u32 mip = 1; mip < mips; ++mip) {
+                          ctx.cmd.barrier(ctx.texture(env), ResourceState::ShaderReadWrite); // mip-1 written
+                          gpu::IblPush push{};
+                          push.source = ctx.storageIndex(env, mip - 1);
+                          push.target = ctx.storageIndex(env, mip);
+                          push.size = std::max(1u, kEnvironmentSize >> mip);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(push.size), groups(push.size), 6);
+                      }
+                  });
 
     // 3. Diffuse irradiance and specular prefilter.
-    device.immediateSubmit([&](CommandList& cmd) {
-        const u32 source = device.bindlessIndex(environment);
-        cmd.barrier(irradiance, ResourceState::ShaderReadWrite);
-        cmd.barrier(prefiltered, ResourceState::ShaderReadWrite);
-
-        gpu::IblPush push{};
-        push.source = source;
-        push.sampler = clamp;
-        push.sourceSize = static_cast<f32>(kEnvironmentSize);
-
-        cmd.bindPipeline(pipelines.iblIrradiance);
-        push.target = device.storageIndex(irradiance, 0);
-        push.size = kIrradianceSize;
-        cmd.pushConstants(push);
-        cmd.dispatch(groups(kIrradianceSize), groups(kIrradianceSize), 6);
-
-        cmd.bindPipeline(pipelines.iblPrefilter);
-        for (u32 mip = 0; mip < kPrefilterMips; ++mip) {
-            push.target = device.storageIndex(prefiltered, mip);
-            push.size = std::max(1u, kPrefilterSize >> mip);
-            push.roughness = static_cast<f32>(mip) / static_cast<f32>(kPrefilterMips - 1);
-            cmd.pushConstants(push);
-            cmd.dispatch(groups(push.size), groups(push.size), 6);
-        }
-        cmd.barrier(irradiance, ResourceState::ShaderRead);
-        cmd.barrier(prefiltered, ResourceState::ShaderRead);
-    });
+    graph.addPass("IBL: irradiance", RGQueue::AsyncCompute,
+                  [&](RGBuilder& b) {
+                      b.read(env);
+                      b.write(irr);
+                  },
+                  [r, env, irr, clamp](RGContext& ctx) {
+                      ctx.cmd.bindPipeline(r->pipelines.iblIrradiance);
+                      gpu::IblPush push{};
+                      push.source = ctx.sampledIndex(env);
+                      push.sampler = clamp;
+                      push.sourceSize = static_cast<f32>(kEnvironmentSize);
+                      push.target = ctx.storageIndex(irr, 0);
+                      push.size = kIrradianceSize;
+                      ctx.cmd.pushConstants(push);
+                      ctx.cmd.dispatch(groups(kIrradianceSize), groups(kIrradianceSize), 6);
+                  });
+    graph.addPass("IBL: prefilter", RGQueue::AsyncCompute,
+                  [&](RGBuilder& b) {
+                      b.read(env);
+                      b.write(pre);
+                  },
+                  [r, env, pre, clamp](RGContext& ctx) {
+                      ctx.cmd.bindPipeline(r->pipelines.iblPrefilter);
+                      gpu::IblPush push{};
+                      push.source = ctx.sampledIndex(env);
+                      push.sampler = clamp;
+                      push.sourceSize = static_cast<f32>(kEnvironmentSize);
+                      for (u32 mip = 0; mip < kPrefilterMips; ++mip) {
+                          push.target = ctx.storageIndex(pre, mip);
+                          push.size = std::max(1u, kPrefilterSize >> mip);
+                          push.roughness = static_cast<f32>(mip) / static_cast<f32>(kPrefilterMips - 1);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(push.size), groups(push.size), 6);
+                      }
+                  });
 
     bakedSunDirection = sunDirection;
     environmentDirty = false;
-    const f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - start).count();
-    EMBER_LOG_INFO("Baked image-based lighting in {:.1f} ms", ms);
+    ++stats.environmentBakes;
+}
+
+// Models whose transfer-queue upload finished become drawable. The frame's graphics work waits on
+// the upload's semaphore (already signaled, so it costs nothing) so its writes are visible.
+void Renderer::Impl::promoteUploads()
+{
+    models.forEach([&](GpuModel& model) {
+        if (!model.resident && device.isComplete(model.upload)) {
+            device.addFrameWait(model.upload);
+            model.resident = true;
+        }
+    });
 }
 
 std::span<DrawItem> Renderer::Impl::buildDrawList(const RenderScene& scene)
@@ -474,27 +668,49 @@ std::span<DrawItem> Renderer::Impl::buildDrawList(const RenderScene& scene)
     EMBER_PROFILE_FUNCTION();
     usize count = 0;
     for (const RenderInstance& instance : scene.instances) {
-        if (const GpuModel* model = models.get(instance.model)) {
+        if (const GpuModel* model = models.get(instance.model); model && model->resident) {
             for (const asset::Instance& node : model->instances) {
                 count += model->meshes[node.mesh].primitiveCount;
             }
         }
     }
-    DrawItem* draws = static_cast<DrawItem*>(frameMemory.allocate(count * sizeof(DrawItem), alignof(DrawItem)));
-    usize i = 0;
+    DrawItem* draws = frameMemory.allocateArray<DrawItem>(count);
+    const BufferHandle instances = instanceBuffer(static_cast<u32>(count));
+    auto* gpuInstances = static_cast<gpu::DrawInstance*>(device.mappedData(instances));
+
+    currentTransforms.clear();
+    u32 i = 0;
     for (const RenderInstance& instance : scene.instances) {
         const GpuModel* model = models.get(instance.model);
-        if (!model) {
+        if (!model || !model->resident) {
             continue;
+        }
+        // Last frame's transform of the same object (by id) gives the motion vectors.
+        mat4 previous = instance.transform;
+        if (instance.id != 0) {
+            currentTransforms[instance.id] = instance.transform;
+            if (const auto it = prevTransforms.find(instance.id); it != prevTransforms.end()) {
+                previous = it->second;
+            }
         }
         for (const asset::Instance& node : model->instances) {
             const mat4 world = instance.transform * node.transform;
+            const mat4 prevWorld = previous * node.transform;
+            const f32 maxScale = std::sqrt(std::max({glm::dot(vec3(world[0]), vec3(world[0])),
+                                                     glm::dot(vec3(world[1]), vec3(world[1])),
+                                                     glm::dot(vec3(world[2]), vec3(world[2]))}));
             const asset::Mesh& mesh = model->meshes[node.mesh];
             for (u32 p = mesh.firstPrimitive; p < mesh.firstPrimitive + mesh.primitiveCount; ++p) {
-                draws[i++] = {model, &model->primitives[p], world};
+                const GpuPrimitive& prim = model->primitives[p];
+                const vec3 center = (prim.boundsMin + prim.boundsMax) * 0.5f;
+                const f32 radius = glm::length(prim.boundsMax - prim.boundsMin) * 0.5f * maxScale;
+                gpuInstances[i] = {world, prevWorld};
+                draws[i] = {model, &prim, i, vec4(vec3(world * vec4(center, 1.0f)), radius)};
+                ++i;
             }
         }
     }
+    std::swap(prevTransforms, currentTransforms);
     return {draws, count};
 }
 
@@ -568,43 +784,52 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
         return {};
     }
 
-    GpuModel gpuModel;
-    gpuModel.vertices = device.createBuffer({.size = model.vertices.size() * sizeof(asset::Vertex),
-                                             .usage = BufferUsage::Storage,
-                                             .debugName = "Model vertices"},
-                                            model.vertices.data());
-    gpuModel.indices = device.createBuffer({.size = model.indices.size() * sizeof(u32),
-                                            .usage = BufferUsage::Index,
-                                            .debugName = "Model indices"},
-                                           model.indices.data());
+    // Everything is copied on the transfer queue in one batch; this call doesn't wait for the GPU.
+    std::vector<BufferUpload> bufferUploads;
+    std::vector<TextureUpload> textureUploads;
 
-    // Textures: full mip chains so distant surfaces don't shimmer.
+    GpuModel gpuModel;
+    const u64 vertexBytes = model.vertices.size() * sizeof(asset::Vertex);
+    const u64 indexBytes = model.indices.size() * sizeof(u32);
+    gpuModel.vertices = device.createBuffer(
+        {.size = vertexBytes, .usage = BufferUsage::Storage | BufferUsage::TransferDst, .debugName = "Model vertices"});
+    gpuModel.indices = device.createBuffer(
+        {.size = indexBytes, .usage = BufferUsage::Index | BufferUsage::TransferDst, .debugName = "Model indices"});
+    bufferUploads.push_back({gpuModel.vertices, model.vertices.data(), vertexBytes});
+    bufferUploads.push_back({gpuModel.indices, model.indices.data(), indexBytes});
+
+    // Textures: full mip chains so distant surfaces don't shimmer. Cooked images already carry them
+    // (sRGB-correct); others get them built on the CPU here, since the transfer queue can't blit.
+    asset::Model mipped; // holds images that needed a mip chain built, alive until uploadAsync returns
     for (const asset::Image& image : model.images) {
+        if (image.pixels.empty() || image.mipLevels > 1) {
+            mipped.images.push_back({});
+        } else {
+            mipped.images.push_back(image);
+        }
+    }
+    asset::generateMipChains(mipped);
+
+    for (usize i = 0; i < model.images.size(); ++i) {
+        const asset::Image& image = model.images[i].mipLevels > 1 ? model.images[i] : mipped.images[i];
         if (image.pixels.empty()) {
             gpuModel.textures.push_back({}); // failed to decode; materials fall back to defaults
             continue;
         }
-        const bool cookedMips = image.mipLevels > 1;
         const TextureHandle texture = device.createTexture(
             {.width = image.width,
              .height = image.height,
-             .mipLevels = cookedMips ? image.mipLevels : mipCount(image.width, image.height),
+             .mipLevels = image.mipLevels,
              .format = image.srgb ? Format::RGBA8Srgb : Format::RGBA8Unorm,
-             .usage = TextureUsage::Sampled | TextureUsage::TransferSrc | TextureUsage::TransferDst,
-             .debugName = image.name.c_str()});
-        if (cookedMips) {
-            // The cooker already built the mip chain (with sRGB-correct filtering): upload it as-is.
-            usize offset = 0;
-            for (u32 mip = 0; mip < image.mipLevels; ++mip) {
-                const usize size = static_cast<usize>(std::max(1u, image.width >> mip)) *
-                                   std::max(1u, image.height >> mip) * 4;
-                EMBER_VERIFY(offset + size <= image.pixels.size());
-                device.uploadTexture(texture, image.pixels.data() + offset, size, mip);
-                offset += size;
-            }
-        } else {
-            device.uploadTexture(texture, image.pixels.data(), image.pixels.size());
-            device.generateMips(texture);
+             .usage = TextureUsage::Sampled | TextureUsage::TransferDst,
+             .debugName = model.images[i].name.c_str()});
+        usize offset = 0;
+        for (u32 mip = 0; mip < image.mipLevels; ++mip) {
+            const usize size =
+                static_cast<usize>(std::max(1u, image.width >> mip)) * std::max(1u, image.height >> mip) * 4;
+            EMBER_VERIFY(offset + size <= image.pixels.size());
+            textureUploads.push_back({texture, image.pixels.data() + offset, size, mip});
+            offset += size;
         }
         gpuModel.textures.push_back(texture);
     }
@@ -637,12 +862,18 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
         materials.push_back(g);
         gpuModel.materialFlags.push_back(g.flags);
     }
+    if (materials.empty()) {
+        materials.push_back({}); // keep the buffer non-empty
+    }
+    const u64 materialBytes = materials.size() * sizeof(gpu::Material);
     gpuModel.materials = device.createBuffer(
-        {.size = materials.size() * sizeof(gpu::Material), .usage = BufferUsage::Storage, .debugName = "Model materials"},
-        materials.data());
+        {.size = materialBytes, .usage = BufferUsage::Storage | BufferUsage::TransferDst, .debugName = "Model materials"});
+    bufferUploads.push_back({gpuModel.materials, materials.data(), materialBytes});
+
+    gpuModel.upload = device.uploadAsync(bufferUploads, textureUploads);
 
     for (const asset::Primitive& p : model.primitives) {
-        gpuModel.primitives.push_back({p.firstIndex, p.indexCount, p.firstVertex, p.material});
+        gpuModel.primitives.push_back({p.firstIndex, p.indexCount, p.firstVertex, p.material, p.boundsMin, p.boundsMax});
     }
     gpuModel.meshes = model.meshes;
     gpuModel.instances = model.instances;
@@ -662,6 +893,24 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
         }
     }
     return r.models.emplace(std::move(gpuModel));
+}
+
+bool Renderer::isModelReady(ModelHandle handle) const
+{
+    const GpuModel* model = m_impl->models.get(handle);
+    return model && (model->resident || m_impl->device.isComplete(model->upload));
+}
+
+u32 Renderer::pendingUploads() const
+{
+    u32 count = 0;
+    m_impl->models.forEach([&](const GpuModel& model) { count += model.resident ? 0 : 1; });
+    return count;
+}
+
+const RenderGraph& Renderer::graph() const
+{
+    return m_impl->graph;
 }
 
 void Renderer::destroyModel(ModelHandle handle)
@@ -707,9 +956,14 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
 {
     EMBER_PROFILE_FUNCTION();
     Impl& r = *m_impl;
+    Impl* rp = &r;
     Device& device = r.device;
+    const RenderSettings& settings = r.settings;
+    const u32 environmentBakes = r.stats.environmentBakes;
     r.stats = {};
+    r.stats.environmentBakes = environmentBakes;
     r.frameMemory.beginFrame();
+    r.graph.reset();
 
     if (r.capturePending) {
         // The copy recorded kFramesInFlight frames ago is complete once we're recording again; to keep
@@ -717,183 +971,550 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         device.waitIdle();
         r.writeCapture();
     }
-
-    r.ensureTargets();
-    r.ensureShadowMap();
-    if (r.settings.shadowBiasConstant != r.builtShadowBiasConstant ||
-        r.settings.shadowBiasSlope != r.builtShadowBiasSlope) {
+    if (settings.shadowBiasConstant != r.builtShadowBiasConstant || settings.shadowBiasSlope != r.builtShadowBiasSlope) {
         r.createPipelines(); // depth bias is fixed pipeline state
     }
+    r.promoteUploads();
+
+    const auto now = std::chrono::steady_clock::now();
+    const f32 deltaTime = std::clamp(std::chrono::duration<f32>(now - r.lastRender).count(), 0.0f, 0.25f);
+    r.lastRender = now;
+    ++r.frameCounter;
+
+    const u32 width = device.backbufferWidth();
+    const u32 height = device.backbufferHeight();
+    const uvec2 size(width, height);
+    r.ensureHistory(width, height);
+    const u32 slot = device.frameIndex();
+
+    // --- Camera, with the TAA jitter -------------------------------------------------------------
+    // Each frame the projection moves by a different sub-pixel offset (Halton 2,3), so TAA can
+    // accumulate several samples per pixel over time.
+    const Camera& camera = scene.camera;
+    const f32 aspect = static_cast<f32>(width) / static_cast<f32>(std::max(height, 1u));
+    const mat4 view = camera.view();
+    const mat4 projNoJitter = perspectiveReverseZ(camera.verticalFov, aspect, camera.nearPlane);
+    vec2 jitter(0.0f);
+    if (settings.taa) {
+        const u32 index = static_cast<u32>(r.frameCounter % 8) + 1;
+        jitter = vec2(halton(index, 2) - 0.5f, halton(index, 3) - 0.5f) * vec2(2.0f / width, 2.0f / height);
+    }
+    mat4 proj = projNoJitter;
+    proj[2][0] += jitter.x;
+    proj[2][1] += jitter.y;
+    const mat4 viewProjNoJitter = projNoJitter * view;
+    const mat4 prevViewProj = r.hasPrevViewProj ? r.prevViewProj : viewProjNoJitter;
+    r.prevViewProj = viewProjNoJitter;
+    r.hasPrevViewProj = true;
+
+    // --- Draw list and camera frustum culling ----------------------------------------------------
+    const std::span<DrawItem> draws = r.buildDrawList(scene);
+    const auto planes = frustumPlanes(viewProjNoJitter);
+    u32* visible = r.frameMemory.allocateArray<u32>(draws.size());
+    u32 visibleCount = 0;
+    for (u32 i = 0; i < draws.size(); ++i) {
+        if (!settings.frustumCulling || sphereVisible(planes, draws[i].sphere)) {
+            visible[visibleCount++] = i;
+        } else {
+            ++r.stats.culledDraws;
+        }
+    }
+    const std::span<const u32> cameraDraws(visible, visibleCount);
+
+    // --- Cascaded shadow maps ----------------------------------------------------------------------
+    // The view frustum up to shadowDistance is cut into slices; each gets its own shadow map, sized to
+    // the slice, so near shadows are sharp and far ones still exist. The splits mix even and
+    // logarithmic spacing (Zhang et al., "Parallel-Split Shadow Maps", 2006).
     const vec3 sunDir = glm::normalize(scene.sun.direction);
+    const u32 cascadeSize = std::clamp(settings.shadowMapSize, 256u, 4096u);
+    const u32 cascadeCount = std::clamp(settings.cascadeCount, 1u, gpu::kMaxCascades);
+    const u32 atlasSize = cascadeSize * 2;
+    const f32 nearPlane = camera.nearPlane;
+    const f32 shadowDistance = std::max(settings.shadowDistance, nearPlane * 4.0f);
+    std::array<mat4, gpu::kMaxCascades> cascadeViewProj{};
+    std::array<std::span<const u32>, gpu::kMaxCascades> cascadeDraws{};
+    vec4 cascadeSplits(shadowDistance);
+    vec4 cascadeTexelWorld(0.0f);
+    {
+        const f32 tanY = std::tan(camera.verticalFov * 0.5f);
+        const f32 tanX = tanY * aspect;
+        const vec3 forward = camera.forward();
+        const vec3 right = camera.right();
+        const vec3 up = glm::cross(right, forward);
+        const vec3 lightUp = std::abs(sunDir.y) > 0.99f ? vec3(0, 0, 1) : vec3(0, 1, 0);
+        f32 sliceStart = nearPlane;
+        for (u32 c = 0; c < cascadeCount; ++c) {
+            const f32 t = static_cast<f32>(c + 1) / static_cast<f32>(cascadeCount);
+            const f32 logSplit = nearPlane * std::pow(shadowDistance / nearPlane, t);
+            const f32 evenSplit = nearPlane + (shadowDistance - nearPlane) * t;
+            const f32 sliceEnd = glm::mix(evenSplit, logSplit, settings.cascadeSplitLambda);
+
+            // A bounding sphere of the slice: its size doesn't change when the camera turns, so the
+            // shadow texels stay the same size and don't shimmer.
+            vec3 corners[8];
+            vec3 center(0.0f);
+            for (u32 k = 0; k < 8; ++k) {
+                const f32 d = (k & 4) ? sliceEnd : sliceStart;
+                const f32 sx = (k & 1) ? 1.0f : -1.0f;
+                const f32 sy = (k & 2) ? 1.0f : -1.0f;
+                corners[k] = camera.position + forward * d + right * (sx * tanX * d) + up * (sy * tanY * d);
+                center += corners[k] / 8.0f;
+            }
+            f32 radius = 0.0f;
+            for (const vec3& corner : corners) {
+                radius = std::max(radius, glm::length(corner - center));
+            }
+            radius = std::ceil(radius * 16.0f) / 16.0f;
+
+            mat4 lightView = glm::lookAt(center + sunDir * radius * 2.0f, center, lightUp);
+            // Snap the light's origin to whole shadow texels, so edges don't crawl when the camera moves.
+            const f32 texelWorld = 2.0f * radius / static_cast<f32>(cascadeSize);
+            const vec4 origin = lightView * vec4(center, 1.0f);
+            const vec2 snapped = glm::floor(vec2(origin) / texelWorld) * texelWorld;
+            lightView = glm::translate(mat4(1.0f), vec3(snapped - vec2(origin), 0.0f)) * lightView;
+            const mat4 lightProj = glm::orthoRH_ZO(-radius, radius, -radius, radius, 0.0f, radius * 4.0f);
+            cascadeViewProj[c] = lightProj * lightView;
+            cascadeSplits[c] = sliceEnd;
+            cascadeTexelWorld[c] = texelWorld;
+
+            // Casters for this cascade: inside its square (anything towards the sun still casts,
+            // because the shadow pipelines clamp depth).
+            u32* list = r.frameMemory.allocateArray<u32>(draws.size());
+            u32 listCount = 0;
+            for (u32 i = 0; i < draws.size(); ++i) {
+                const vec4& sphere = draws[i].sphere;
+                const vec3 p = vec3(lightView * vec4(vec3(sphere), 1.0f));
+                if (std::abs(p.x) <= radius + sphere.w && std::abs(p.y) <= radius + sphere.w &&
+                    -p.z - sphere.w <= radius * 4.0f) {
+                    list[listCount++] = i;
+                }
+            }
+            cascadeDraws[c] = {list, listCount};
+            sliceStart = sliceEnd;
+        }
+    }
+    r.stats.frameMemoryUsed = r.frameMemory.used();
+    r.stats.frameMemoryCapacity = r.frameMemory.capacity();
+
+    // --- Local lights --------------------------------------------------------------------------------
+    auto* gpuLights = static_cast<gpu::Light*>(device.mappedData(r.lightBuffers[slot]));
+    const u32 lightCount = static_cast<u32>(std::min<usize>(scene.lights.size(), kMaxLights));
+    for (u32 i = 0; i < lightCount; ++i) {
+        const LocalLight& light = scene.lights[i];
+        gpu::Light g{};
+        g.position = light.position;
+        g.range = std::max(light.range, 0.01f);
+        g.color = light.color * light.intensity;
+        g.type = light.type == LightType::Spot ? gpu::kLightSpot : gpu::kLightPoint;
+        g.direction = glm::normalize(light.direction);
+        // Spot cone, as a linear function of cos(angle) (Filament's formulation).
+        const f32 cosOuter = std::cos(light.outerAngle);
+        const f32 cosInner = std::cos(std::min(light.innerAngle, light.outerAngle - 0.001f));
+        g.spotScale = 1.0f / std::max(cosInner - cosOuter, 1e-4f);
+        g.spotOffset = -cosOuter * g.spotScale;
+        gpuLights[i] = g;
+    }
+    r.stats.lights = lightCount;
+
+    const BufferHandle frameBuffer = r.frameBuffers[slot];
+    const u64 frameAddress = device.deviceAddress(frameBuffer);
+    const u64 instanceAddress = device.deviceAddress(r.instanceBuffers[slot]);
+    const u32 clampSampler = device.bindlessIndex(r.clampSampler);
+
+    // --- The frame's render graph ------------------------------------------------------------------
+    RenderGraph& graph = r.graph;
+    const RGTexture backbuffer = graph.importTexture("Backbuffer", device.backbuffer());
+    const RGTexture irradiance = graph.importTexture("Irradiance", r.irradiance);
+    const RGTexture prefiltered = graph.importTexture("Prefiltered specular", r.prefiltered);
+    const RGTexture brdfLut = graph.importTexture("BRDF LUT", r.brdfLut);
+    const RGTexture environment = graph.importTexture("Environment", r.environment);
+    const RGBuffer lightBuffer = graph.importBuffer("Lights", r.lightBuffers[slot]);
     // The procedural sky follows the sun, so re-bake when it moves (HDR environments don't care).
     if (!r.equirect.isValid() && glm::length(sunDir - r.bakedSunDirection) > 1e-4f) {
         r.environmentDirty = true;
     }
-    if (r.environmentDirty) {
-        r.bakeEnvironment(sunDir);
+    if (r.environmentDirty || r.brdfLutDirty) {
+        r.addEnvironmentPasses(sunDir, environment, irradiance, prefiltered, brdfLut);
     }
 
-    // --- Scene bounds -> shadow camera ----------------------------------------------------------
-    vec3 sceneMin(std::numeric_limits<f32>::max());
-    vec3 sceneMax(std::numeric_limits<f32>::lowest());
-    for (const RenderInstance& instance : scene.instances) {
-        const GpuModel* model = r.models.get(instance.model);
-        if (!model) {
-            continue;
-        }
-        for (int corner = 0; corner < 8; ++corner) {
-            const vec3 local((corner & 1) ? model->boundsMax.x : model->boundsMin.x,
-                             (corner & 2) ? model->boundsMax.y : model->boundsMin.y,
-                             (corner & 4) ? model->boundsMax.z : model->boundsMin.z);
-            const vec3 world = vec3(instance.transform * vec4(local, 1.0f));
-            sceneMin = glm::min(sceneMin, world);
-            sceneMax = glm::max(sceneMax, world);
-        }
-    }
-    if (sceneMin.x > sceneMax.x) {
-        sceneMin = vec3(-1.0f);
-        sceneMax = vec3(1.0f);
-    }
-    const vec3 center = (sceneMin + sceneMax) * 0.5f;
-    const f32 radius = std::max(glm::length(sceneMax - sceneMin) * 0.5f, 0.01f);
-    const vec3 up = std::abs(sunDir.y) > 0.99f ? vec3(0, 0, 1) : vec3(0, 1, 0);
-    mat4 lightView = glm::lookAt(center + sunDir * radius * 2.0f, center, up);
-    // Snap the light's origin to whole shadow-map texels, so edges don't crawl when the scene moves.
-    const f32 texelWorld = 2.0f * radius / static_cast<f32>(r.shadowMapSize);
-    vec4 origin = lightView * vec4(center, 1.0f);
-    const vec2 snapped = glm::floor(vec2(origin) / texelWorld) * texelWorld;
-    lightView = glm::translate(mat4(1.0f), vec3(snapped - vec2(origin), 0.0f)) * lightView;
-    const mat4 lightProj = glm::orthoRH_ZO(-radius, radius, -radius, radius, 0.0f, radius * 4.0f);
-    const mat4 lightViewProj = lightProj * lightView;
+    // Light culling (async compute): which lights touch each cluster.
+    RGBuffer clusters;
+    graph.addPass("Light culling", RGQueue::AsyncCompute,
+                  [&](RGBuilder& b) {
+                      b.read(lightBuffer);
+                      clusters = b.createBuffer("Light clusters", u64(kClusterCount) * kClusterStride * sizeof(u32));
+                      b.write(clusters);
+                  },
+                  [rp, frameAddress](RGContext& ctx) {
+                      ctx.cmd.bindPipeline(rp->pipelines.cullLights);
+                      ctx.cmd.pushConstants(gpu::CullPush{frameAddress});
+                      ctx.cmd.dispatch((kClusterCount + 63) / 64);
+                  });
 
-    // --- Frame constants -----------------------------------------------------------------------
-    const f32 aspect = static_cast<f32>(r.targetWidth) / static_cast<f32>(std::max(r.targetHeight, 1u));
-    const mat4 view = scene.camera.view();
-    const mat4 proj = perspectiveReverseZ(scene.camera.verticalFov, aspect, scene.camera.nearPlane);
+    // Depth prepass: every visible surface's depth, before any shading.
+    RGTexture depth;
+    graph.addPass("Depth prepass", RGQueue::Graphics,
+                  [&](RGBuilder& b) {
+                      depth = b.createTexture("Depth", {.width = width, .height = height, .format = kDepthFormat});
+                      b.depthAttachment(depth, LoadOp::Clear, 0.0f);
+                  },
+                  [rp, draws, cameraDraws, frameAddress, instanceAddress](RGContext& ctx) {
+                      PipelineHandle bound{};
+                      for (u32 index : cameraDraws) {
+                          const DrawItem& item = draws[index];
+                          const u32 flags = item.model->materialFlags[item.primitive->material];
+                          const PipelineHandle pipeline = (flags & gpu::kMaterialAlphaMask) ? rp->pipelines.depthMasked
+                                                          : (flags & gpu::kMaterialDoubleSided) ? rp->pipelines.depthTwoSided
+                                                                                                : rp->pipelines.depthOpaque;
+                          if (pipeline != bound) {
+                              ctx.cmd.bindPipeline(pipeline);
+                              bound = pipeline;
+                          }
+                          ctx.cmd.pushConstants(makeDrawPush(rp->device, item, frameAddress, instanceAddress));
+                          drawItem(ctx.cmd, item);
+                      }
+                  });
 
+    // Linear view depth: read by SSAO (on the compute queue) and TAA.
+    const RGTexture viewDepth =
+        graph.createTexture("View depth", {.width = width, .height = height, .format = kViewDepthFormat});
+    graph.addPass("View depth", RGQueue::Graphics,
+                  [&](RGBuilder& b) {
+                      b.read(depth);
+                      b.write(viewDepth);
+                  },
+                  [rp, depth, viewDepth, frameAddress, size](RGContext& ctx) {
+                      ctx.cmd.bindPipeline(rp->pipelines.viewDepth);
+                      gpu::SsaoPush push{};
+                      push.frame = frameAddress;
+                      push.source = ctx.sampledIndex(depth);
+                      push.target = ctx.storageIndex(viewDepth);
+                      push.size = size;
+                      ctx.cmd.pushConstants(push);
+                      ctx.cmd.dispatch(groups(size.x), groups(size.y));
+                  });
+
+    // SSAO (async compute): runs alongside the shadow cascades.
+    RGTexture ao;
+    if (settings.ssao) {
+        const RGTexture aoRaw = graph.createTexture("SSAO (noisy)", {.width = width, .height = height, .format = kAoFormat});
+        ao = graph.createTexture("SSAO", {.width = width, .height = height, .format = kAoFormat});
+        const f32 radius = settings.ssaoRadius;
+        const f32 intensity = settings.ssaoIntensity;
+        graph.addPass("SSAO", RGQueue::AsyncCompute,
+                      [&](RGBuilder& b) {
+                          b.read(viewDepth);
+                          b.write(aoRaw);
+                      },
+                      [rp, viewDepth, aoRaw, frameAddress, size, radius, intensity](RGContext& ctx) {
+                          ctx.cmd.bindPipeline(rp->pipelines.ssao);
+                          gpu::SsaoPush push{};
+                          push.frame = frameAddress;
+                          push.source = ctx.sampledIndex(viewDepth);
+                          push.target = ctx.storageIndex(aoRaw);
+                          push.radius = radius;
+                          push.intensity = intensity;
+                          push.size = size;
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(size.x), groups(size.y));
+                      });
+        graph.addPass("SSAO blur", RGQueue::AsyncCompute,
+                      [&](RGBuilder& b) {
+                          b.read(aoRaw);
+                          b.read(viewDepth);
+                          b.write(ao);
+                      },
+                      [rp, viewDepth, aoRaw, ao, frameAddress, size](RGContext& ctx) {
+                          ctx.cmd.bindPipeline(rp->pipelines.ssaoBlur);
+                          gpu::SsaoPush push{};
+                          push.frame = frameAddress;
+                          push.source = ctx.sampledIndex(aoRaw);
+                          push.source2 = ctx.sampledIndex(viewDepth);
+                          push.target = ctx.storageIndex(ao);
+                          push.size = size;
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(size.x), groups(size.y));
+                      });
+    }
+
+    // Shadow cascades, all in one atlas (2x2 tiles).
+    RGTexture shadowAtlas;
+    graph.addPass("Shadow cascades", RGQueue::Graphics,
+                  [&](RGBuilder& b) {
+                      shadowAtlas = b.createTexture("Shadow atlas", {.width = atlasSize, .height = atlasSize, .format = kShadowFormat});
+                      b.depthAttachment(shadowAtlas, LoadOp::Clear, 1.0f);
+                  },
+                  [rp, draws, cascadeDraws, cascadeCount, cascadeSize, frameAddress, instanceAddress](RGContext& ctx) {
+                      for (u32 c = 0; c < cascadeCount; ++c) {
+                          const f32 x = static_cast<f32>((c & 1) * cascadeSize);
+                          const f32 y = static_cast<f32>((c >> 1) * cascadeSize);
+                          ctx.cmd.setViewport(x, y, static_cast<f32>(cascadeSize), static_cast<f32>(cascadeSize));
+                          ctx.cmd.setScissor(static_cast<i32>(x), static_cast<i32>(y), cascadeSize, cascadeSize);
+                          PipelineHandle bound{};
+                          for (u32 index : cascadeDraws[c]) {
+                              const DrawItem& item = draws[index];
+                              const bool masked =
+                                  (item.model->materialFlags[item.primitive->material] & gpu::kMaterialAlphaMask) != 0;
+                              const PipelineHandle pipeline = masked ? rp->pipelines.shadowMasked : rp->pipelines.shadowOpaque;
+                              if (pipeline != bound) {
+                                  ctx.cmd.bindPipeline(pipeline);
+                                  bound = pipeline;
+                              }
+                              ctx.cmd.pushConstants(makeDrawPush(rp->device, item, frameAddress, instanceAddress, c));
+                              drawItem(ctx.cmd, item);
+                              ++rp->stats.shadowDrawCalls;
+                          }
+                      }
+                  });
+
+    // Main pass: shading (sun + cascaded shadows, clustered lights, IBL + SSAO), motion vectors, sky.
+    RGTexture hdr;
+    RGTexture velocity;
+    graph.addPass("Main pass", RGQueue::Graphics,
+                  [&](RGBuilder& b) {
+                      hdr = b.createTexture("HDR color", {.width = width, .height = height, .format = kHdrFormat});
+                      velocity = b.createTexture("Motion vectors", {.width = width, .height = height, .format = kVelocityFormat});
+                      b.read(shadowAtlas);
+                      if (ao.isValid()) {
+                          b.read(ao);
+                      }
+                      b.read(clusters);
+                      b.read(lightBuffer);
+                      b.read(irradiance);
+                      b.read(prefiltered);
+                      b.read(brdfLut);
+                      b.read(environment);
+                      b.colorAttachment(hdr, LoadOp::Clear, vec4(0.0f, 0.0f, 0.0f, 1.0f));
+                      b.colorAttachment(velocity, LoadOp::Clear, vec4(0.0f));
+                      b.depthAttachment(depth, LoadOp::Load); // from the prepass
+                  },
+                  [rp, draws, cameraDraws, frameAddress, instanceAddress](RGContext& ctx) {
+                      PipelineHandle bound{};
+                      for (u32 index : cameraDraws) {
+                          const DrawItem& item = draws[index];
+                          const bool doubleSided =
+                              (item.model->materialFlags[item.primitive->material] & gpu::kMaterialDoubleSided) != 0;
+                          const PipelineHandle pipeline = doubleSided ? rp->pipelines.meshDoubleSided : rp->pipelines.meshOpaque;
+                          if (pipeline != bound) {
+                              ctx.cmd.bindPipeline(pipeline);
+                              bound = pipeline;
+                          }
+                          ctx.cmd.pushConstants(makeDrawPush(rp->device, item, frameAddress, instanceAddress));
+                          drawItem(ctx.cmd, item);
+                          ++rp->stats.drawCalls;
+                          rp->stats.triangles += item.primitive->indexCount / 3;
+                      }
+                      ctx.cmd.bindPipeline(rp->pipelines.sky);
+                      ctx.cmd.pushConstants(gpu::SkyPush{frameAddress});
+                      ctx.cmd.draw(3);
+                  });
+
+    // TAA: blend this frame into the history.
+    RGTexture color = hdr;
+    if (settings.taa) {
+        const RGTexture historyPrev = graph.importTexture("TAA history (last frame)", r.history[1 - r.historyIndex]);
+        const RGTexture historyNext = graph.importTexture("TAA history", r.history[r.historyIndex]);
+        const u32 reset = r.historyValid ? 0u : 1u;
+        graph.addPass("TAA", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(hdr);
+                          b.read(velocity);
+                          b.read(viewDepth);
+                          b.read(historyPrev);
+                          b.write(historyNext);
+                      },
+                      [rp, hdr, velocity, viewDepth, historyPrev, historyNext, frameAddress, clampSampler, reset,
+                       size](RGContext& ctx) {
+                          ctx.cmd.bindPipeline(rp->pipelines.taa);
+                          gpu::TaaPush push{};
+                          push.frame = frameAddress;
+                          push.current = ctx.sampledIndex(hdr);
+                          push.velocity = ctx.sampledIndex(velocity);
+                          push.viewDepth = ctx.sampledIndex(viewDepth);
+                          push.history = ctx.sampledIndex(historyPrev);
+                          push.target = ctx.storageIndex(historyNext);
+                          push.sampler = clampSampler;
+                          push.reset = reset;
+                          push.size = size;
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(size.x), groups(size.y));
+                      });
+        color = historyNext;
+        r.historyValid = true;
+        r.historyIndex = 1 - r.historyIndex;
+    } else {
+        r.historyValid = false;
+    }
+
+    // Bloom: half-resolution mip chain, down then up.
+    RGTexture bloom;
+    if (settings.bloom) {
+        const u32 bloomWidth = std::max(1u, width / 2);
+        const u32 bloomHeight = std::max(1u, height / 2);
+        const u32 mips = std::min(kBloomMips, mipCount(bloomWidth, bloomHeight));
+        bloom = graph.createTexture("Bloom", {.width = bloomWidth, .height = bloomHeight, .mipLevels = mips, .format = kHdrFormat});
+        graph.addPass("Bloom", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(color);
+                          b.read(bloom); // its own smaller mips are sampled while the bigger ones are written
+                          b.write(bloom);
+                      },
+                      [rp, color, bloom, size, mips, clampSampler, bloomWidth, bloomHeight](RGContext& ctx) {
+                          auto mipSize = [&](u32 mip) {
+                              return uvec2(std::max(1u, bloomWidth >> mip), std::max(1u, bloomHeight >> mip));
+                          };
+                          const TextureHandle bloomTexture = ctx.texture(bloom);
+                          ctx.cmd.bindPipeline(rp->pipelines.bloomDown);
+                          for (u32 mip = 0; mip < mips; ++mip) {
+                              if (mip > 0) {
+                                  ctx.cmd.barrier(bloomTexture, ResourceState::ShaderReadWrite); // previous mip written
+                              }
+                              const uvec2 source = mip == 0 ? size : mipSize(mip - 1);
+                              gpu::BloomPush push{};
+                              push.source = mip == 0 ? ctx.sampledIndex(color) : ctx.sampledIndex(bloom);
+                              push.sampler = clampSampler;
+                              push.target = ctx.storageIndex(bloom, mip);
+                              push.karis = mip == 0 ? 1u : 0u;
+                              push.sourceTexel = vec2(1.0f) / vec2(source);
+                              push.sourceLod = mip == 0 ? 0.0f : static_cast<f32>(mip - 1);
+                              push.size = mipSize(mip);
+                              ctx.cmd.pushConstants(push);
+                              ctx.cmd.dispatch(groups(push.size.x), groups(push.size.y));
+                          }
+                          ctx.cmd.bindPipeline(rp->pipelines.bloomUp);
+                          for (u32 mip = mips - 1; mip-- > 0;) {
+                              ctx.cmd.barrier(bloomTexture, ResourceState::ShaderReadWrite);
+                              gpu::BloomPush push{};
+                              push.source = ctx.sampledIndex(bloom);
+                              push.sampler = clampSampler;
+                              push.target = ctx.storageIndex(bloom, mip);
+                              push.sourceTexel = vec2(1.0f) / vec2(mipSize(mip + 1));
+                              push.sourceLod = static_cast<f32>(mip + 1);
+                              push.radius = 1.0f;
+                              push.size = mipSize(mip);
+                              ctx.cmd.pushConstants(push);
+                              ctx.cmd.dispatch(groups(push.size.x), groups(push.size.y));
+                          }
+                      });
+    }
+
+    // Auto exposure: meter the scene, adapt over time.
+    RGTexture exposure;
+    if (settings.autoExposure) {
+        exposure = graph.importTexture("Exposure", r.exposure);
+        gpu::ExposurePush push{};
+        push.sampler = clampSampler;
+        push.reset = r.exposureReset ? 1u : 0u;
+        push.minEv = settings.autoExposureMinEv;
+        push.maxEv = settings.autoExposureMaxEv;
+        push.speedUp = settings.autoExposureSpeed * 1.5f; // eyes adjust to brightness faster than to dark
+        push.speedDown = settings.autoExposureSpeed;
+        push.deltaTime = deltaTime;
+        push.lowPercent = 0.1f;
+        push.highPercent = 0.9f;
+        r.exposureReset = false;
+        graph.addPass("Auto exposure", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(color);
+                          b.write(exposure);
+                      },
+                      [rp, color, exposure, push](RGContext& ctx) {
+                          gpu::ExposurePush p = push;
+                          p.source = ctx.sampledIndex(color);
+                          p.target = ctx.storageIndex(exposure);
+                          ctx.cmd.bindPipeline(rp->pipelines.exposure);
+                          ctx.cmd.pushConstants(p);
+                          ctx.cmd.dispatch(1);
+                      });
+    } else {
+        r.exposureReset = true;
+    }
+
+    // Tonemap to the backbuffer.
+    const gpu::TonemapPush tonemapSettings{0,
+                                           clampSampler,
+                                           static_cast<u32>(settings.tonemapper),
+                                           device.isBackbufferSrgb() ? 0u : 1u,
+                                           std::exp2(settings.exposureEv),
+                                           0,
+                                           settings.bloom ? settings.bloomStrength : 0.0f,
+                                           ~0u};
+    graph.addPass("Tonemap", RGQueue::Graphics,
+                  [&](RGBuilder& b) {
+                      b.read(color);
+                      if (bloom.isValid()) {
+                          b.read(bloom);
+                      }
+                      if (exposure.isValid()) {
+                          b.read(exposure);
+                      }
+                      b.colorAttachment(backbuffer, LoadOp::DontCare);
+                  },
+                  [rp, color, bloom, exposure, tonemapSettings](RGContext& ctx) {
+                      gpu::TonemapPush push = tonemapSettings;
+                      push.hdrTexture = ctx.sampledIndex(color);
+                      push.bloomTexture = bloom.isValid() ? ctx.sampledIndex(bloom) : push.hdrTexture;
+                      push.exposureTexture = exposure.isValid() ? ctx.sampledIndex(exposure) : ~0u;
+                      ctx.cmd.bindPipeline(rp->pipelines.tonemap);
+                      ctx.cmd.pushConstants(push);
+                      ctx.cmd.draw(3);
+                  });
+
+    graph.compile();
+
+    // --- Frame constants (they need the graph's physical resources) -------------------------------
     gpu::FrameData frame{};
     frame.view = view;
     frame.proj = proj;
     frame.viewProj = proj * view;
     frame.invViewProj = glm::inverse(frame.viewProj);
-    frame.lightViewProj = lightViewProj;
-    frame.cameraPosition = scene.camera.position;
-    frame.time = std::chrono::duration<f32>(std::chrono::steady_clock::now() - r.startTime).count();
+    frame.viewProjNoJitter = viewProjNoJitter;
+    frame.prevViewProjNoJitter = prevViewProj;
+    frame.invViewProjNoJitter = glm::inverse(viewProjNoJitter);
+    for (u32 c = 0; c < gpu::kMaxCascades; ++c) {
+        frame.cascadeViewProj[c] = cascadeViewProj[c];
+    }
+    frame.cascadeSplits = cascadeSplits;
+    frame.cascadeTexelWorld = cascadeTexelWorld;
+    frame.cameraPosition = camera.position;
+    frame.time = std::chrono::duration<f32>(now - r.startTime).count();
     frame.sunDirection = sunDir;
     frame.sunIntensity = scene.sun.intensity;
     frame.sunColor = scene.sun.color;
-    frame.iblIntensity = r.settings.iblIntensity;
+    frame.iblIntensity = settings.iblIntensity;
     frame.irradianceMap = device.bindlessIndex(r.irradiance);
     frame.prefilteredMap = device.bindlessIndex(r.prefiltered);
     frame.brdfLut = device.bindlessIndex(r.brdfLut);
     frame.prefilteredMipCount = kPrefilterMips;
-    frame.shadowMap = device.bindlessIndex(r.shadowMap);
+    frame.shadowMap = device.bindlessIndex(graph.texture(shadowAtlas));
     frame.linearSampler = device.bindlessIndex(r.linearSampler);
-    frame.clampSampler = device.bindlessIndex(r.clampSampler);
+    frame.clampSampler = clampSampler;
     frame.shadowSampler = device.bindlessIndex(r.shadowSampler);
-    frame.shadowNormalBias = r.settings.shadowNormalBias * texelWorld;
-    frame.shadowTexelSize = 1.0f / static_cast<f32>(r.shadowMapSize);
-    frame.debugView = static_cast<u32>(r.settings.debugView);
+    frame.shadowNormalBias = settings.shadowNormalBias;
+    frame.shadowTexelSize = 1.0f / static_cast<f32>(atlasSize);
+    frame.debugView = static_cast<u32>(settings.debugView);
     frame.skyMap = device.bindlessIndex(r.environment);
-    frame.viewportSize = vec2(static_cast<f32>(r.targetWidth), static_cast<f32>(r.targetHeight));
+    frame.viewportSize = vec2(size);
     frame.proceduralSky = r.equirect.isValid() ? 0u : 1u;
-    frame.skyIntensity = r.settings.skyIntensity;
-
-    const BufferHandle frameBuffer = r.frameBuffers[device.frameIndex()];
+    frame.skyIntensity = settings.skyIntensity;
+    frame.jitter = jitter;
+    frame.frameIndex = static_cast<u32>(r.frameCounter);
+    frame.cascadeCount = cascadeCount;
+    frame.nearPlane = nearPlane;
+    frame.shadowDistance = shadowDistance;
+    frame.aoTexture = ao.isValid() ? device.bindlessIndex(graph.texture(ao)) : device.bindlessIndex(r.whiteTexture);
+    frame.lights = device.deviceAddress(r.lightBuffers[slot]);
+    frame.clusters = device.deviceAddress(graph.buffer(clusters));
+    frame.lightCount = lightCount;
+    frame.clusterStride = kClusterStride;
+    const f32 logDepthRange = std::log(kClusterFar / nearPlane);
+    frame.clusterScale = static_cast<f32>(kClusterGrid.z) / logDepthRange;
+    frame.clusterBias = -static_cast<f32>(kClusterGrid.z) * std::log(nearPlane) / logDepthRange;
+    frame.clusterGrid = kClusterGrid;
+    frame.clusterFar = kClusterFar;
     std::memcpy(device.mappedData(frameBuffer), &frame, sizeof(frame));
-    const u64 frameAddress = device.deviceAddress(frameBuffer);
 
-    auto makePush = [&](const GpuModel& model, const GpuPrimitive& prim, const mat4& world) {
-        gpu::DrawPush push{};
-        push.frame = frameAddress;
-        push.vertices = device.deviceAddress(model.vertices);
-        push.materials = device.deviceAddress(model.materials);
-        push.materialIndex = prim.material;
-        push.model = world;
-        return push;
-    };
-
-    const std::span<DrawItem> draws = r.buildDrawList(scene);
-    r.stats.frameMemoryUsed = r.frameMemory.used();
-    r.stats.frameMemoryCapacity = r.frameMemory.capacity();
-
-    // --- Shadow pass ---------------------------------------------------------------------------
-    {
-        ScopedLabel label(cmd, "Shadow map");
-        RenderingDesc rendering;
-        rendering.depth = {r.shadowMap, LoadOp::Clear, 1.0f};
-        cmd.beginRendering(rendering);
-        PipelineHandle bound{};
-        for (const DrawItem& draw : draws) {
-            const GpuModel& model = *draw.model;
-            const GpuPrimitive& prim = *draw.primitive;
-            const bool masked = (model.materialFlags[prim.material] & gpu::kMaterialAlphaMask) != 0;
-            const PipelineHandle pipeline = masked ? r.pipelines.shadowMasked : r.pipelines.shadowOpaque;
-            if (pipeline != bound) {
-                cmd.bindPipeline(pipeline);
-                bound = pipeline;
-            }
-            cmd.bindIndexBuffer(model.indices);
-            cmd.pushConstants(makePush(model, prim, draw.world));
-            cmd.drawIndexed(prim.indexCount, 1, prim.firstIndex, static_cast<i32>(prim.firstVertex));
-            ++r.stats.shadowDrawCalls;
-        }
-        cmd.endRendering();
-        cmd.barrier(r.shadowMap, ResourceState::ShaderRead);
-    }
-
-    // --- Main pass: opaque meshes, then the sky behind them ------------------------------------
-    {
-        ScopedLabel label(cmd, "Main pass");
-        RenderingDesc rendering;
-        rendering.colorCount = 1;
-        rendering.colors[0] = {r.hdrTarget, LoadOp::Clear, {0.0f, 0.0f, 0.0f, 1.0f}};
-        rendering.depth = {r.depthTarget, LoadOp::Clear, 0.0f};
-        cmd.beginRendering(rendering);
-
-        PipelineHandle bound{};
-        for (const DrawItem& draw : draws) {
-            const GpuModel& model = *draw.model;
-            const GpuPrimitive& prim = *draw.primitive;
-            const bool doubleSided = (model.materialFlags[prim.material] & gpu::kMaterialDoubleSided) != 0;
-            const PipelineHandle pipeline = doubleSided ? r.pipelines.meshDoubleSided : r.pipelines.meshOpaque;
-            if (pipeline != bound) {
-                cmd.bindPipeline(pipeline);
-                bound = pipeline;
-            }
-            cmd.bindIndexBuffer(model.indices);
-            cmd.pushConstants(makePush(model, prim, draw.world));
-            cmd.drawIndexed(prim.indexCount, 1, prim.firstIndex, static_cast<i32>(prim.firstVertex));
-            ++r.stats.drawCalls;
-            r.stats.triangles += prim.indexCount / 3;
-        }
-
-        cmd.bindPipeline(r.pipelines.sky);
-        cmd.pushConstants(gpu::SkyPush{frameAddress});
-        cmd.draw(3);
-        cmd.endRendering();
-        cmd.barrier(r.hdrTarget, ResourceState::ShaderRead);
-    }
-
-    // --- Tonemap to the backbuffer -------------------------------------------------------------
-    {
-        ScopedLabel label(cmd, "Tonemap");
-        RenderingDesc rendering;
-        rendering.colorCount = 1;
-        rendering.colors[0] = {device.backbuffer(), LoadOp::DontCare};
-        cmd.beginRendering(rendering);
-        cmd.bindPipeline(r.pipelines.tonemap);
-        gpu::TonemapPush push{};
-        push.hdrTexture = device.bindlessIndex(r.hdrTarget);
-        push.sampler = device.bindlessIndex(r.pointClampSampler);
-        push.tonemapper = static_cast<u32>(r.settings.tonemapper);
-        push.outputSrgb = device.isBackbufferSrgb() ? 0u : 1u;
-        push.exposure = std::exp2(r.settings.exposureEv);
-        cmd.pushConstants(push);
-        cmd.draw(3);
-        cmd.endRendering();
-    }
-
+    graph.execute(cmd);
 }
 
 void Renderer::recordCapture(CommandList& cmd)

@@ -6,8 +6,8 @@ namespace ember::rhi {
 
 class Device;
 
-// Records GPU commands for one frame (or one immediate submission).
-// Get one from Device::beginFrame() or Device::immediateSubmit(); never create it yourself.
+// Records GPU commands for one queue: the frame's main graphics list (Device::beginFrame), an extra
+// list for any queue (Device::acquireCommandList), or an immediate submission. Never create one yourself.
 //
 // Binding model (see shaders/core/Bindless.slang):
 // - Every pipeline shares one layout: a global bindless table of textures/samplers/storage images,
@@ -36,11 +36,19 @@ public:
                      u32 firstInstance = 0);
     void dispatch(u32 groupsX, u32 groupsY = 1, u32 groupsZ = 1);
 
-    // Moves a texture to a new state (layout + memory dependency). No-op if it's already there,
-    // except ShaderReadWrite -> ShaderReadWrite, which still waits for earlier writes.
+    // Barriers are collected and recorded together just before the next command that needs them.
+    //
+    // Moves a texture to a new state (layout + memory dependency). No-op if it's already in a read-only
+    // state; a write state (e.g. ShaderReadWrite -> ShaderReadWrite) still waits for earlier writes.
+    // Work done in that state on *another* queue must be waited for with a semaphore (SyncPoint):
+    // a barrier only orders work on its own queue.
     void barrier(TextureHandle texture, ResourceState newState);
-    // Makes all earlier writes (buffers included) visible to all later commands. Heavy-handed but simple;
-    // the render graph (phase 3) replaces this with precise barriers.
+    void barrier(BufferHandle buffer, ResourceState newState); // same rules; buffers have no layout
+    // Moves a texture to newState and throws away its contents (cheaper than keeping them).
+    // `aliased` lists the last states of resources that used the same memory before (render graph
+    // aliasing): their work has to finish before this texture overwrites the memory.
+    void discard(TextureHandle texture, ResourceState newState, std::span<const ResourceState> aliased = {});
+    // Makes all earlier writes visible to all later commands. Heavy-handed; prefer precise barriers.
     void globalBarrier();
 
     void copyBuffer(BufferHandle src, u64 srcOffset, BufferHandle dst, u64 dstOffset, u64 size);
@@ -51,6 +59,8 @@ public:
     // Named regions shown in RenderDoc / Nsight captures.
     void beginLabel(const char* name);
     void endLabel();
+
+    QueueType queue() const; // which queue this list will be submitted to
 
     struct Impl;
     CommandList() = default; // an empty list; only the Device hands out usable ones

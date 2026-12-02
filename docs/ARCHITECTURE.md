@@ -29,11 +29,12 @@ Conventions: engine code doesn't throw exceptions (it returns errors or fails fa
 ```
 apps/        sandbox, editor, game
 runtime      engine loop, world, system scheduling          (planned)
-render       forward PBR renderer: shadows, IBL, sky, tonemap; shader hot reload (render graph: phase 3)
+render       render graph; forward PBR renderer: shadows, IBL (async compute), sky, tonemap; shader hot reload
 physics / audio / anim                                      (planned)
-scene        EnTT world: transforms, hierarchy, scene files     asset  cooked formats, AssetManager (async, ref-counted, hot reload), glTF/HDR importers
+scene        EnTT world: transforms, hierarchy, scene files
+asset        cooked formats, AssetManager (async, ref-counted, hot reload), glTF/HDR importers
 debugui      Dear ImGui theme + reflection-driven inspector
-rhi          Vulkan device, swapchain, bindless table, command lists, resources
+rhi          Vulkan device, queues + timelines, swapchain, bindless table, command lists, resources, heaps
 platform     window, input, files, threads, time
 core         types, log, assert, handles, memory (allocators + tracking), jobs, math, Guid, reflection, JSON
 
@@ -61,7 +62,7 @@ cmake/                                    build helpers (ember_configure_target)
 
 Each module is one static library target: `ember::core`, `ember::platform`, `ember::rhi`, ...
 
-## RHI design (target)
+## RHI design
 
 - Thin and explicit, shaped like Vulkan/D3D12 rather than OpenGL.
 - **Bindless**: one global descriptor set (sampled images, samplers, storage images) and one pipeline
@@ -69,24 +70,68 @@ Each module is one static library target: `ember::core`, `ember::platform`, `emb
   through 64-bit device addresses (`Vertex* vertices` in Slang). No per-draw descriptor sets.
 - Buffers and shaders share **scalar layout** (`-fvk-use-scalar-layout`), so C++ structs in
   `render/src/GpuTypes.h` match `shaders/core/Common.slang` field for field.
-- **Texture states**: the RHI tracks each texture's state (`ResourceState`) and emits the barrier
-  when you ask for a new one. Storage textures stay in GENERAL layout.
+- **Resource states**: the RHI tracks each texture's and buffer's state (`ResourceState`) and emits
+  the barrier when you ask for a new one. Barriers are batched and recorded together right before the
+  next command that needs them. Storage textures stay in GENERAL layout. `discard()` transitions from
+  UNDEFINED (contents dropped) and waits for whatever used the same memory before (aliasing).
 - **Conventions**: reverse-Z depth (1 = near, clear to 0, `Greater`), flipped viewport so clip
   space is y-up, counter-clockwise front faces (glTF).
-- **Frames in flight** (2): per-frame command pools, fences and semaphores. Destruction is deferred until the GPU is done with a resource.
-- Queues: graphics, async compute, transfer.
+- **Queues**: graphics, compute and transfer (`QueueType`). Separate queue families are preferred
+  (async compute and the DMA copy engine); without them a type shares the graphics queue. Each queue
+  has a **timeline semaphore**; every submission signals the next value and returns it as a
+  `SyncPoint`, which other submissions (or the CPU) can wait for. Resources use CONCURRENT sharing
+  across the families, so no ownership transfers are needed (the tradeoff: some GPUs then skip
+  compression on those images).
+- Barriers only name stages their queue supports; stages of other queues are dropped, because that
+  work is ordered by the semaphore the submission waits on.
+- **Frames in flight** (2): per-frame, per-queue command pools. `beginFrame` waits on the graphics and
+  compute timeline values of the frame that last used the slot (no fences). Destruction is deferred
+  until that frame and every transfer submitted before the destroy call have finished.
+- **Async uploads**: `uploadAsync` copies through one staging buffer on the transfer queue and
+  returns a `SyncPoint`; `addFrameWait` makes the frame's graphics work wait on it.
+- **Placed resources**: `createHeap` + `createPlacedTexture/Buffer` put resources at chosen offsets
+  in one memory block (VMA aliasing), which is what render graph aliasing needs.
 - The backend is chosen at compile time, so draws don't go through virtual calls.
 
 `rhi::Device` owns the instance, device, swapchain, frame sync and every resource. Resources are handles; destroying one is deferred until the GPU has finished the frames that could use it.
 
-## Renderer design (target)
+## Renderer design
 
 ```
 ECS world --extract--> RenderScene --> Render Graph --> RHI
                        (flat arrays)    setup -> compile -> execute
 ```
 
-- **Render graph**: passes declare the resources they read and write. The graph removes unused passes, aliases transient memory, inserts barriers and schedules async compute.
+- **Render graph** (`render/RenderGraph.h`): rebuilt every frame. Each pass declares what it creates,
+  reads and writes, plus a trivially destructible execute lambda. `compile()` then:
+  1. culls passes whose writes nobody reads (writes to imported resources always count);
+  2. computes each transient resource's lifetime (first..last pass);
+  3. places transients in one heap, biggest first, letting resources with disjoint lifetimes share
+     memory. Resources touched by async compute are never aliased;
+  4. splits passes into per-queue submissions. A pass that needs another queue's results starts a
+     new submission that waits on that one's semaphore. Waits on earlier frames' work on imported
+     resources are tracked across frames;
+  5. creates (or reuses from a per-frame-slot cache) the placed textures and buffers.
+  `execute()` records each pass with its barriers, begins/ends rendering for raster passes, submits
+  every submission but the last graphics one, which goes into the frame's main list.
+- **The frame today** (forward+; async compute passes in brackets):
+
+  ```
+  [IBL bake, only when the sky changes]   [light culling: lights -> 16x9x24 clusters]
+  depth prepass -> view depth -> [SSAO -> SSAO blur]
+                                  shadow cascades (4 in one atlas)       <- overlaps SSAO
+  main pass (sun + CSM, clustered lights, IBL x SSAO; writes HDR + motion vectors), sky
+  -> TAA (history ping-pong) -> bloom (half-res mip chain) -> auto exposure (histogram) -> tonemap -> ImGui
+  ```
+
+  The depth prepass lets the main pass test GreaterEqual without writing depth, so each pixel is
+  shaded once. Draws are frustum-culled per view (camera, each cascade) on the CPU using bounding
+  spheres. Per-draw transforms (this frame's and last frame's, for motion vectors) live in a
+  per-frame instance buffer; push constants only carry addresses and indices.
+  The editor's Engine panel shows the compiled graph and can export it as Graphviz.
+- **Lighting units**: the sun and IBL are in arbitrary relative units; auto exposure meters the
+  scene (10th-90th percentile of log luminance) and maps it to middle grey, then "Compensation (EV)"
+  shifts it.
 - **Features** (shadows, GI, post) each add passes, so a technique can be swapped (e.g. DDGI to SDF-based GI) without touching the rest.
 
 ## Frame model (target)

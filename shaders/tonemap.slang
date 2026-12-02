@@ -1,4 +1,4 @@
-// Maps the HDR scene color to the display: exposure, then a tone curve, then (if needed) sRGB encoding.
+// Maps the HDR scene color to the display: bloom, exposure, then a tone curve, then (if needed) sRGB encoding.
 
 #include "core/Common.slang"
 
@@ -7,7 +7,10 @@ struct TonemapPush {
     uint sampler;
     uint tonemapper; // 0 none (clip), 1 Reinhard, 2 ACES (fitted), 3 AgX, 4 Khronos PBR Neutral
     uint outputSrgb; // 1: the target is UNORM, so encode sRGB here; 0: the hardware does it
-    float exposure;  // linear multiplier (2^EV)
+    float exposure;  // linear multiplier (2^EV): the manual exposure, or the compensation on top of auto
+    uint bloomTexture;
+    float bloomStrength; // 0 = no bloom
+    uint exposureTexture; // auto exposure (1x1, R = linear multiplier), or ~0 for manual
 };
 [[vk::push_constant]] TonemapPush pc;
 
@@ -77,7 +80,17 @@ FullscreenOut vsMain(uint vertexId : SV_VertexID)
 [shader("fragment")]
 float4 psMain(FullscreenOut input) : SV_Target
 {
-    float3 hdr = sampleTextureLevel(pc.hdrTexture, pc.sampler, input.uv, 0).rgb * pc.exposure;
+    float3 hdr = sampleTextureLevel(pc.hdrTexture, pc.sampler, input.uv, 0).rgb;
+    if (pc.bloomStrength > 0.0) {
+        // Mixed in, not added: bloom moves energy around instead of creating it.
+        float3 bloom = sampleTextureLevel(pc.bloomTexture, pc.sampler, input.uv, 0).rgb;
+        hdr = lerp(hdr, bloom, pc.bloomStrength);
+    }
+    float exposure = pc.exposure;
+    if (pc.exposureTexture != ~0u) {
+        exposure *= gTextures[NonUniformResourceIndex(pc.exposureTexture)].Load(int3(0, 0, 0)).r;
+    }
+    hdr *= exposure;
     float3 color;
     switch (pc.tonemapper) {
     case 1: color = hdr / (1.0 + hdr); break;

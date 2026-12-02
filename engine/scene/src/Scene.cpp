@@ -25,6 +25,8 @@ void registerBuiltins()
         Scene::registerComponent<Transform>("Transform");
         Scene::registerComponent<MeshRenderer>("MeshRenderer");
         Scene::registerComponent<DirectionalLight>("DirectionalLight");
+        Scene::registerComponent<PointLight>("PointLight");
+        Scene::registerComponent<SpotLight>("SpotLight");
         Scene::registerComponent<Spin>("Spin");
     });
 }

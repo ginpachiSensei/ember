@@ -15,8 +15,13 @@ FullscreenOut vsMain(uint vertexId : SV_VertexID)
     return fullscreenTriangle(vertexId, 0.0);
 }
 
+struct SkyOut {
+    float4 color : SV_Target0;
+    float2 velocity : SV_Target1; // 0: TAA reprojects sky pixels from the camera motion instead
+};
+
 [shader("fragment")]
-float4 psMain(FullscreenOut input) : SV_Target
+SkyOut psMain(FullscreenOut input)
 {
     FrameData frame = *pc.frame;
     // Un-project a point on the near plane (depth 1 in reverse-Z) to get the view ray.
@@ -28,5 +33,8 @@ float4 psMain(FullscreenOut input) : SV_Target
     if (frame.proceduralSky != 0) {
         color += sunDisk(dir, normalize(frame.sunDirection), frame.sunColor * frame.sunIntensity);
     }
-    return float4(color, 1.0);
+    SkyOut o;
+    o.color = float4(color, 1.0);
+    o.velocity = 0.0;
+    return o;
 }

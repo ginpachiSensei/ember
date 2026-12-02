@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 #include <optional>
+#include <string>
 
 namespace ember::rhi {
 
@@ -209,7 +210,6 @@ bool Device::Impl::init()
 {
     pendingWidth = desc.width;
     pendingHeight = desc.height;
-    frameCommandListImpl.device = this;
 
     if (!createInstance() || !createSurface() || !pickGpu() || !createDevice()) {
         return false;
@@ -397,16 +397,98 @@ bool Device::Impl::pickGpu()
     EMBER_LOG_INFO("GPU: {} (Vulkan {}.{}.{})", gpuProperties.deviceName,
                    VK_API_VERSION_MAJOR(gpuProperties.apiVersion), VK_API_VERSION_MINOR(gpuProperties.apiVersion),
                    VK_API_VERSION_PATCH(gpuProperties.apiVersion));
+    selectQueues();
     return true;
+}
+
+// Finds a queue for each QueueType. Separate queue families are preferred: on most discrete GPUs a
+// compute-only family runs alongside graphics (async compute), and a transfer-only family is the
+// copy engine (DMA), which moves data without using shader cores at all.
+void Device::Impl::selectQueues()
+{
+    u32 familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, families.data());
+
+    auto findFamily = [&](VkQueueFlags want, VkQueueFlags avoid) -> std::optional<u32> {
+        for (u32 i = 0; i < familyCount; ++i) {
+            const VkQueueFlags flags = families[i].queueFlags;
+            if ((flags & want) == want && (flags & avoid) == 0 && families[i].queueCount > 0) {
+                // Copies of small mips need a transfer granularity of one texel.
+                const VkExtent3D g = families[i].minImageTransferGranularity;
+                if (g.width == 1 && g.height == 1 && g.depth == 1) {
+                    return i;
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    std::vector<u32> used(familyCount, 0); // queues taken from each family so far
+    auto assign = [&](QueueType type, u32 family) {
+        Queue& q = queue(type);
+        q.family = family;
+        if (used[family] < families[family].queueCount) {
+            q.index = used[family]++;
+        } else {
+            q.index = used[family] - 1; // share the family's last queue
+        }
+        const VkQueueFlags flags = families[family].queueFlags;
+        q.graphics = (flags & VK_QUEUE_GRAPHICS_BIT) != 0;
+        if (q.graphics) {
+            q.stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            q.primaryStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        } else if (flags & VK_QUEUE_COMPUTE_BIT) {
+            q.stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            q.primaryStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        } else {
+            q.stages = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            q.primaryStage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        }
+    };
+
+    assign(QueueType::Graphics, graphicsFamily);
+    const std::optional<u32> computeFamily = findFamily(VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT);
+    assign(QueueType::Compute, computeFamily.value_or(graphicsFamily));
+    const std::optional<u32> transferFamily =
+        findFamily(VK_QUEUE_TRANSFER_BIT, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+    assign(QueueType::Transfer, transferFamily.value_or(queue(QueueType::Compute).family));
+
+    const Queue& g = queue(QueueType::Graphics);
+    sharingFamilies.clear();
+    for (Queue& q : queues) {
+        q.dedicated = &q == &g || q.family != g.family || q.index != g.index;
+        if (std::find(sharingFamilies.begin(), sharingFamilies.end(), q.family) == sharingFamilies.end()) {
+            sharingFamilies.push_back(q.family);
+        }
+    }
+    queueCounts = used;
+
+    auto describe = [&](QueueType type) {
+        const Queue& q = queue(type);
+        return std::string(q.dedicated ? "own queue" : "shares graphics") + ", family " + std::to_string(q.family);
+    };
+    EMBER_LOG_INFO("Queues: graphics family {}; compute: {}; transfer: {}", g.family, describe(QueueType::Compute),
+                   describe(QueueType::Transfer));
 }
 
 bool Device::Impl::createDevice()
 {
-    const f32 queuePriority = 1.0f;
-    VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    queueInfo.queueFamilyIndex = graphicsFamily;
-    queueInfo.queueCount = 1;
-    queueInfo.pQueuePriorities = &queuePriority;
+    const f32 priorities[16] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                                1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    std::vector<VkDeviceQueueCreateInfo> queueInfos;
+    for (u32 family = 0; family < queueCounts.size(); ++family) {
+        if (queueCounts[family] == 0) {
+            continue;
+        }
+        VkDeviceQueueCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        info.queueFamilyIndex = family;
+        info.queueCount = std::min(queueCounts[family], 16u);
+        info.pQueuePriorities = priorities;
+        queueInfos.push_back(info);
+    }
 
     FeatureChain features;
     features.request();
@@ -415,8 +497,8 @@ bool Device::Impl::createDevice()
 
     VkDeviceCreateInfo createInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     createInfo.pNext = &features.core;
-    createInfo.queueCreateInfoCount = 1;
-    createInfo.pQueueCreateInfos = &queueInfo;
+    createInfo.queueCreateInfoCount = static_cast<u32>(queueInfos.size());
+    createInfo.pQueueCreateInfos = queueInfos.data();
     createInfo.enabledExtensionCount = 1;
     createInfo.ppEnabledExtensionNames = extensions;
 
@@ -426,7 +508,10 @@ bool Device::Impl::createDevice()
         return false;
     }
     volkLoadDevice(device);
-    vkGetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);
+    for (Queue& q : queues) {
+        vkGetDeviceQueue(device, q.family, q.index, &q.queue);
+    }
+    graphicsQueue = queue(QueueType::Graphics).queue;
 
     VmaVulkanFunctions vmaFunctions{};
     vmaFunctions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -499,21 +584,26 @@ void Device::Impl::createBindless()
 
 void Device::Impl::createFrames()
 {
+    // One timeline semaphore per queue: its value counts that queue's finished submissions.
+    for (Queue& q : queues) {
+        VkSemaphoreTypeCreateInfo typeInfo{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        typeInfo.initialValue = 0;
+        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        info.pNext = &typeInfo;
+        EMBER_VK_CHECK(vkCreateSemaphore(device, &info, nullptr, &q.timeline));
+    }
+    setDebugName(VK_OBJECT_TYPE_SEMAPHORE, reinterpret_cast<u64>(queue(QueueType::Graphics).timeline), "Graphics timeline");
+    setDebugName(VK_OBJECT_TYPE_SEMAPHORE, reinterpret_cast<u64>(queue(QueueType::Compute).timeline), "Compute timeline");
+    setDebugName(VK_OBJECT_TYPE_SEMAPHORE, reinterpret_cast<u64>(queue(QueueType::Transfer).timeline), "Transfer timeline");
+
     for (FrameData& frame : frames) {
-        VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        poolInfo.queueFamilyIndex = graphicsFamily;
-        EMBER_VK_CHECK(vkCreateCommandPool(device, &poolInfo, nullptr, &frame.commandPool));
-
-        VkCommandBufferAllocateInfo allocInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        allocInfo.commandPool = frame.commandPool;
-        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocInfo.commandBufferCount = 1;
-        EMBER_VK_CHECK(vkAllocateCommandBuffers(device, &allocInfo, &frame.commandBuffer));
-
-        VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT; // so the first wait returns immediately
-        EMBER_VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &frame.inFlight));
-
+        for (u32 q = 0; q < kFrameQueues; ++q) {
+            VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+            poolInfo.queueFamilyIndex = queues[q].family;
+            EMBER_VK_CHECK(vkCreateCommandPool(device, &poolInfo, nullptr, &frame.queues[q].pool));
+        }
         VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         EMBER_VK_CHECK(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &frame.imageAvailable));
     }
@@ -522,8 +612,114 @@ void Device::Impl::createFrames()
     poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     poolInfo.queueFamilyIndex = graphicsFamily;
     EMBER_VK_CHECK(vkCreateCommandPool(device, &poolInfo, nullptr, &immediatePool));
+    poolInfo.queueFamilyIndex = queue(QueueType::Transfer).family;
+    EMBER_VK_CHECK(vkCreateCommandPool(device, &poolInfo, nullptr, &transferPool));
     VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     EMBER_VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &immediateFence));
+}
+
+u64 Device::Impl::completedValue(QueueType type) const
+{
+    const Queue& q = queue(type);
+    if (q.completed < q.submitted) {
+        EMBER_VK_CHECK(vkGetSemaphoreCounterValue(device, q.timeline, &q.completed));
+    }
+    return q.completed;
+}
+
+void Device::Impl::bindBindless(VkCommandBuffer cmd, QueueType type)
+{
+    if (queue(type).graphics) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &bindlessSet, 0, nullptr);
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &bindlessSet, 0, nullptr);
+}
+
+CommandList* Device::Impl::beginList(QueueType type)
+{
+    EMBER_VERIFY(static_cast<u32>(type) < kFrameQueues); // transfers go through uploadAsync
+    QueueFrame& qf = frames[frameIndex].queues[static_cast<u32>(type)];
+    if (qf.used == qf.buffers.size()) {
+        VkCommandBufferAllocateInfo allocInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocInfo.commandPool = qf.pool;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.commandBufferCount = 1;
+        VkCommandBuffer buffer = VK_NULL_HANDLE;
+        EMBER_VK_CHECK(vkAllocateCommandBuffers(device, &allocInfo, &buffer));
+        qf.buffers.push_back(buffer);
+        qf.impls.emplace_back();
+        qf.lists.emplace_back();
+        Device::attach(qf.lists.back(), &qf.impls.back());
+    }
+    CommandList::Impl& impl = qf.impls[qf.used];
+    impl.device = this;
+    impl.cmd = qf.buffers[qf.used];
+    impl.queue = type;
+    impl.imageBarriers.clear();
+    impl.bufferBarriers.clear();
+
+    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    EMBER_VK_CHECK(vkBeginCommandBuffer(impl.cmd, &beginInfo));
+    bindBindless(impl.cmd, type);
+    return &qf.lists[qf.used++];
+}
+
+SyncPoint Device::Impl::submitCommandBuffer(QueueType type, VkCommandBuffer cmd, std::span<const SyncPoint> waits,
+                                            VkSemaphore binaryWait, VkSemaphore binarySignal)
+{
+    Queue& q = queue(type);
+
+    // One wait per queue is enough: the latest value covers the earlier ones.
+    std::array<u64, kQueueCount> waitValues{};
+    for (const SyncPoint& w : waits) {
+        u64& v = waitValues[static_cast<u32>(w.queue)];
+        v = std::max(v, w.value);
+    }
+    std::array<VkSemaphoreSubmitInfo, kQueueCount + 1> waitInfos{};
+    u32 waitCount = 0;
+    for (u32 i = 0; i < kQueueCount; ++i) {
+        if (waitValues[i] == 0 || i == static_cast<u32>(type)) {
+            continue; // nothing to wait for, or the same queue (already in submission order)
+        }
+        VkSemaphoreSubmitInfo& info = waitInfos[waitCount++];
+        info = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        info.semaphore = queues[i].timeline;
+        info.value = waitValues[i];
+        info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
+    if (binaryWait) {
+        VkSemaphoreSubmitInfo& info = waitInfos[waitCount++];
+        info = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        info.semaphore = binaryWait;
+        info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
+
+    VkSemaphoreSubmitInfo signals[2] = {};
+    signals[0] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    signals[0].semaphore = q.timeline;
+    signals[0].value = q.submitted + 1;
+    signals[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    if (binarySignal) {
+        signals[1] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        signals[1].semaphore = binarySignal;
+        signals[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
+
+    VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    commandInfo.commandBuffer = cmd;
+
+    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    submit.waitSemaphoreInfoCount = waitCount;
+    submit.pWaitSemaphoreInfos = waitInfos.data();
+    submit.commandBufferInfoCount = 1;
+    submit.pCommandBufferInfos = &commandInfo;
+    submit.signalSemaphoreInfoCount = binarySignal ? 2 : 1;
+    submit.pSignalSemaphoreInfos = signals;
+    EMBER_VK_CHECK(vkQueueSubmit2(q.queue, 1, &submit, VK_NULL_HANDLE));
+    ++q.submitted;
+    ++stats.submissions;
+    return {type, q.submitted};
 }
 
 bool Device::Impl::createSwapchain(u32 width, u32 height)
@@ -615,6 +811,8 @@ bool Device::Impl::createSwapchain(u32 width, u32 height)
     for (u32 i = 0; i < actualCount; ++i) {
         VulkanTexture texture;
         texture.image = images[i];
+        texture.swapchainImage = true;
+        texture.ownsMemory = false;
         texture.desc.width = extent.width;
         texture.desc.height = extent.height;
         texture.desc.format = swapchainRhiFormat;
@@ -669,7 +867,7 @@ void Device::Impl::runPendingDeletes(bool all)
 {
     auto it = pendingDeletes.begin();
     while (it != pendingDeletes.end()) {
-        if (all || it->frame <= completedFrame) {
+        if (all || (it->frame <= completedFrame && it->transferValue <= completedValue(QueueType::Transfer))) {
             it->destroy();
             it = pendingDeletes.erase(it);
         } else {
@@ -701,18 +899,23 @@ void Device::Impl::shutdown()
         runPendingDeletes(true);
         for (FrameData& frame : frames) {
             vkDestroySemaphore(device, frame.imageAvailable, nullptr);
-            vkDestroyFence(device, frame.inFlight, nullptr);
-            vkDestroyCommandPool(device, frame.commandPool, nullptr); // also frees its command buffer
+            for (QueueFrame& qf : frame.queues) {
+                vkDestroyCommandPool(device, qf.pool, nullptr); // also frees its command buffers
+            }
+        }
+        for (Queue& q : queues) {
+            vkDestroySemaphore(device, q.timeline, nullptr);
         }
         vkDestroyCommandPool(device, immediatePool, nullptr);
+        vkDestroyCommandPool(device, transferPool, nullptr);
         vkDestroyFence(device, immediateFence, nullptr);
         destroySwapchainObjects();
         if (swapchain != VK_NULL_HANDLE) {
             vkDestroySwapchainKHR(device, swapchain, nullptr);
         }
-        if (textures.size() || buffers.size() || pipelines.size()) {
-            EMBER_LOG_WARN("RHI shutdown with live resources: {} textures, {} buffers, {} pipelines",
-                           textures.size(), buffers.size(), pipelines.size());
+        if (textures.size() || buffers.size() || pipelines.size() || heaps.size()) {
+            EMBER_LOG_WARN("RHI shutdown with live resources: {} textures, {} buffers, {} pipelines, {} heaps",
+                           textures.size(), buffers.size(), pipelines.size(), heaps.size());
         }
         // Samplers are owned by the device for its whole life.
         samplers.forEach([&](VulkanSampler& s) { vkDestroySampler(device, s.sampler, nullptr); });
@@ -743,7 +946,6 @@ std::unique_ptr<Device> Device::create(const DeviceDesc& desc)
 {
     auto impl = std::make_unique<Impl>();
     impl->desc = desc;
-    impl->frameCommandList.m_impl = &impl->frameCommandListImpl;
     if (!impl->init()) {
         impl->shutdown();
         return nullptr;
@@ -761,6 +963,11 @@ Device::~Device()
     m_impl->shutdown();
 }
 
+void Device::attach(CommandList& list, CommandList::Impl* impl)
+{
+    list.m_impl = impl;
+}
+
 CommandList* Device::beginFrame()
 {
     Impl& d = *m_impl;
@@ -772,13 +979,30 @@ CommandList* Device::beginFrame()
 
     FrameData& frame = d.frames[d.frameIndex];
 
-    // Wait until the GPU is done with the last use of this frame's resources.
+    // Wait until the GPU is done with the last use of this frame slot (graphics and compute work).
     {
-        EMBER_PROFILE_SCOPE("Wait for GPU (fence)");
-        EMBER_VK_CHECK(vkWaitForFences(d.device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
+        EMBER_PROFILE_SCOPE("Wait for GPU (frame slot)");
+        VkSemaphore semaphores[kFrameQueues];
+        u64 values[kFrameQueues];
+        u32 count = 0;
+        for (u32 q = 0; q < kFrameQueues; ++q) {
+            if (frame.timelineValues[q] > 0) {
+                semaphores[count] = d.queues[q].timeline;
+                values[count] = frame.timelineValues[q];
+                ++count;
+            }
+        }
+        if (count > 0) {
+            VkSemaphoreWaitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            waitInfo.semaphoreCount = count;
+            waitInfo.pSemaphores = semaphores;
+            waitInfo.pValues = values;
+            EMBER_VK_CHECK(vkWaitSemaphores(d.device, &waitInfo, UINT64_MAX));
+        }
     }
     d.completedFrame = std::max(d.completedFrame, frame.frameNumber);
     d.runPendingDeletes(false);
+    d.recycleTransfers();
 
     VkResult acquire = VK_SUCCESS;
     {
@@ -796,25 +1020,18 @@ CommandList* Device::beginFrame()
         EMBER_VK_CHECK(acquire);
     }
 
-    // Only reset the fence once we know we will submit work that signals it.
-    EMBER_VK_CHECK(vkResetFences(d.device, 1, &frame.inFlight));
-    EMBER_VK_CHECK(vkResetCommandPool(d.device, frame.commandPool, 0));
+    for (QueueFrame& qf : frame.queues) {
+        EMBER_VK_CHECK(vkResetCommandPool(d.device, qf.pool, 0));
+        qf.used = 0;
+    }
     frame.frameNumber = d.frameNumber;
-
-    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    EMBER_VK_CHECK(vkBeginCommandBuffer(frame.commandBuffer, &beginInfo));
-    vkCmdBindDescriptorSets(frame.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipelineLayout, 0, 1,
-                            &d.bindlessSet, 0, nullptr);
-    vkCmdBindDescriptorSets(frame.commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipelineLayout, 0, 1,
-                            &d.bindlessSet, 0, nullptr);
 
     // The previous contents of the swapchain image are irrelevant.
     d.texture(d.swapchainTextures[d.imageIndex]).state = ResourceState::Undefined;
 
-    d.frameCommandListImpl.cmd = frame.commandBuffer;
     d.frameActive = true;
-    return &d.frameCommandList;
+    d.frameCommandList = d.beginList(QueueType::Graphics);
+    return d.frameCommandList;
 }
 
 void Device::endFrame()
@@ -823,28 +1040,16 @@ void Device::endFrame()
     EMBER_ASSERT(d.frameActive);
     FrameData& frame = d.frames[d.frameIndex];
 
-    d.frameCommandList.barrier(d.swapchainTextures[d.imageIndex], ResourceState::Present);
-    EMBER_VK_CHECK(vkEndCommandBuffer(frame.commandBuffer));
+    CommandList& cmd = *d.frameCommandList;
+    cmd.barrier(d.swapchainTextures[d.imageIndex], ResourceState::Present);
+    cmd.m_impl->flushBarriers();
+    EMBER_VK_CHECK(vkEndCommandBuffer(cmd.m_impl->cmd));
 
-    VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    waitInfo.semaphore = frame.imageAvailable;
-    waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    VkSemaphoreSubmitInfo signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signalInfo.semaphore = d.renderFinished[d.imageIndex];
-    signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-    commandInfo.commandBuffer = frame.commandBuffer;
-
-    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    submit.waitSemaphoreInfoCount = 1;
-    submit.pWaitSemaphoreInfos = &waitInfo;
-    submit.commandBufferInfoCount = 1;
-    submit.pCommandBufferInfos = &commandInfo;
-    submit.signalSemaphoreInfoCount = 1;
-    submit.pSignalSemaphoreInfos = &signalInfo;
-    EMBER_VK_CHECK(vkQueueSubmit2(d.graphicsQueue, 1, &submit, frame.inFlight));
+    d.submitCommandBuffer(QueueType::Graphics, cmd.m_impl->cmd, d.frameWaits, frame.imageAvailable,
+                          d.renderFinished[d.imageIndex]);
+    for (u32 q = 0; q < kFrameQueues; ++q) {
+        frame.timelineValues[q] = d.queues[q].submitted;
+    }
 
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     present.waitSemaphoreCount = 1;
@@ -864,9 +1069,62 @@ void Device::endFrame()
         EMBER_VK_CHECK(result);
     }
 
+    d.frameWaits.clear();
+    d.lastStats = d.stats;
+    d.stats = {};
+    d.frameCommandList = nullptr;
     d.frameIndex = (d.frameIndex + 1) % kFramesInFlight;
     ++d.frameNumber;
     d.frameActive = false;
+}
+
+CommandList* Device::acquireCommandList(QueueType queue)
+{
+    EMBER_ASSERT(m_impl->frameActive);
+    return m_impl->beginList(queue);
+}
+
+SyncPoint Device::submit(CommandList* list, std::span<const SyncPoint> waits)
+{
+    Impl& d = *m_impl;
+    EMBER_ASSERT(list && list != d.frameCommandList); // the main list is submitted by endFrame
+    list->m_impl->flushBarriers();
+    EMBER_VK_CHECK(vkEndCommandBuffer(list->m_impl->cmd));
+    const QueueType type = list->m_impl->queue;
+    if (type == QueueType::Graphics && !d.frameWaits.empty()) {
+        std::vector<SyncPoint> all(waits.begin(), waits.end());
+        all.insert(all.end(), d.frameWaits.begin(), d.frameWaits.end());
+        return d.submitCommandBuffer(type, list->m_impl->cmd, all);
+    }
+    return d.submitCommandBuffer(type, list->m_impl->cmd, waits);
+}
+
+void Device::addFrameWait(SyncPoint point)
+{
+    if (point.isValid()) {
+        m_impl->frameWaits.push_back(point);
+    }
+}
+
+bool Device::isComplete(SyncPoint point) const
+{
+    return point.value <= m_impl->completedValue(point.queue);
+}
+
+SyncPoint Device::lastSubmitted(QueueType queue) const
+{
+    return {queue, m_impl->queue(queue).submitted};
+}
+
+Device::QueueInfo Device::queueInfo(QueueType queue) const
+{
+    const Queue& q = m_impl->queue(queue);
+    return {q.family, q.index, queue != QueueType::Graphics && q.dedicated};
+}
+
+Device::FrameStats Device::lastFrameStats() const
+{
+    return m_impl->lastStats;
 }
 
 void Device::immediateSubmit(const std::function<void(CommandList&)>& record)
@@ -884,13 +1142,16 @@ void Device::immediateSubmit(const std::function<void(CommandList&)>& record)
     VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     EMBER_VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipelineLayout, 0, 1, &d.bindlessSet, 0, nullptr);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipelineLayout, 0, 1, &d.bindlessSet, 0, nullptr);
+    d.bindBindless(cmd, QueueType::Graphics);
 
-    CommandList::Impl listImpl{&d, cmd};
+    CommandList::Impl listImpl;
+    listImpl.device = &d;
+    listImpl.cmd = cmd;
+    listImpl.queue = QueueType::Graphics;
     CommandList list;
     list.m_impl = &listImpl;
     record(list);
+    listImpl.flushBarriers();
 
     EMBER_VK_CHECK(vkEndCommandBuffer(cmd));
     VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
@@ -1038,6 +1299,7 @@ void Device::renderImGui(CommandList& cmd)
     if (!drawData) {
         return;
     }
+    EMBER_ASSERT(cmd.queue() == QueueType::Graphics);
 
     ScopedLabel label(cmd, "ImGui");
     RenderingDesc rendering;
@@ -1048,8 +1310,7 @@ void Device::renderImGui(CommandList& cmd)
     ImGui_ImplVulkan_RenderDrawData(drawData, cmd.m_impl->cmd);
     cmd.endRendering();
     // ImGui binds its own descriptor set; put the bindless table back for anything recorded later.
-    vkCmdBindDescriptorSets(cmd.m_impl->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipelineLayout, 0, 1,
-                            &d.bindlessSet, 0, nullptr);
+    d.bindBindless(cmd.m_impl->cmd, QueueType::Graphics);
 }
 
 } // namespace ember::rhi

@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <span>
 
 namespace ember::rhi {
 
@@ -24,6 +25,11 @@ struct DeviceDesc {
 //
 // Resources are referenced by handles. Destroying a resource is deferred until the GPU
 // has finished every frame that might still use it, so it's safe to destroy at any time.
+//
+// Queues: work can be submitted to the graphics, compute and transfer queues (see QueueType).
+// Each queue has a timeline semaphore; every submission returns the SyncPoint it signals, and
+// other submissions (or the CPU) can wait for it. Resources are shared between the queues, so no
+// ownership transfers are needed, but work on different queues must be ordered with SyncPoints.
 class Device {
 public:
     static std::unique_ptr<Device> create(const DeviceDesc& desc);
@@ -33,9 +39,11 @@ public:
     Device& operator=(const Device&) = delete;
 
     // --- Frame ---------------------------------------------------------------------------------
-    // Returns nullptr when this frame should be skipped (e.g. window minimized or swapchain rebuilt).
+    // Returns the frame's main graphics command list, or nullptr when this frame should be skipped
+    // (e.g. window minimized or swapchain rebuilt). The main list is submitted last, by endFrame(),
+    // after any lists submitted with submit() during the frame.
     CommandList* beginFrame();
-    void endFrame(); // moves the backbuffer to Present, submits and presents
+    void endFrame(); // moves the backbuffer to Present, submits the main list and presents
     TextureHandle backbuffer() const; // the swapchain image for the current frame
     Format backbufferFormat() const;
     u32 backbufferWidth() const;
@@ -49,9 +57,34 @@ public:
     // Records commands, submits them and waits for the GPU. For loading and one-off setup work.
     void immediateSubmit(const std::function<void(CommandList&)>& record);
 
+    // --- Queues and submissions -----------------------------------------------------------------
+    // An extra command list for this frame (between beginFrame and endFrame), on any queue.
+    CommandList* acquireCommandList(QueueType queue);
+    // Submits a list from acquireCommandList. It starts once every `waits` point is reached.
+    SyncPoint submit(CommandList* list, std::span<const SyncPoint> waits = {});
+    // Makes every graphics submission of the current frame wait for `point` (free if it's already done).
+    // For data produced elsewhere (e.g. an upload) that this frame's rendering reads.
+    void addFrameWait(SyncPoint point);
+    bool isComplete(SyncPoint point) const; // non-blocking
+    SyncPoint lastSubmitted(QueueType queue) const;
+
+    struct QueueInfo {
+        u32 family = 0;
+        u32 index = 0;
+        bool dedicated = false; // false: shares the graphics queue (no overlap)
+    };
+    QueueInfo queueInfo(QueueType queue) const;
+
+    // Copies data into buffers and textures on the transfer queue without blocking. Buffers need
+    // TransferDst usage; textures need TransferDst and end up in ShaderRead. Wait for the returned
+    // point (isComplete, then addFrameWait) before rendering with the resources.
+    SyncPoint uploadAsync(std::span<const BufferUpload> buffers, std::span<const TextureUpload> textures);
+
     // --- Buffers -------------------------------------------------------------------------------
     // GpuOnly buffers with initialData are filled through a staging copy (blocking).
     BufferHandle createBuffer(const BufferDesc& desc, const void* initialData = nullptr);
+    // A GpuOnly buffer in caller-provided memory (see createHeap). Destroying it leaves the memory alone.
+    BufferHandle createPlacedBuffer(const BufferDesc& desc, HeapHandle heap, u64 offset);
     void destroyBuffer(BufferHandle buffer);
     void* mappedData(BufferHandle buffer); // Upload/Readback memory only; stays mapped for its lifetime
     u64 deviceAddress(BufferHandle buffer); // the 64-bit pointer shaders use to read it
@@ -59,6 +92,9 @@ public:
 
     // --- Textures ------------------------------------------------------------------------------
     TextureHandle createTexture(const TextureDesc& desc);
+    // A texture in caller-provided memory. Several placed resources may overlap (aliasing),
+    // as long as only one of them is in use at a time; see CommandList::discard.
+    TextureHandle createPlacedTexture(const TextureDesc& desc, HeapHandle heap, u64 offset);
     void destroyTexture(TextureHandle texture);
     const TextureDesc& textureDesc(TextureHandle texture) const;
     // Blocking upload of one mip of one layer (cube face). Leaves the texture in ShaderRead.
@@ -71,6 +107,13 @@ public:
 
     SamplerHandle createSampler(const SamplerDesc& desc);
     u32 bindlessIndex(SamplerHandle sampler) const;
+
+    // --- Memory heaps (for placed resources) ---------------------------------------------------
+    MemoryRequirements memoryRequirements(const TextureDesc& desc) const;
+    MemoryRequirements memoryRequirements(const BufferDesc& desc) const;
+    // GPU-local memory. memoryTypeBits: the AND of the requirements of what will be placed in it.
+    HeapHandle createHeap(u64 size, u32 memoryTypeBits, const char* debugName = nullptr);
+    void destroyHeap(HeapHandle heap); // destroy the resources placed in it first
 
     // --- Pipelines -----------------------------------------------------------------------------
     PipelineHandle createGraphicsPipeline(const GraphicsPipelineDesc& desc); // invalid handle on failure
@@ -92,10 +135,17 @@ public:
     };
     MemoryUsage gpuMemory() const;
 
+    struct FrameStats {
+        u32 barriers = 0;    // image + buffer barriers recorded
+        u32 submissions = 0; // queue submissions (all queues)
+    };
+    FrameStats lastFrameStats() const; // of the last finished frame
+
     struct Impl;
 
 private:
     explicit Device(std::unique_ptr<Impl> impl);
+    static void attach(CommandList& list, CommandList::Impl* impl);
     std::unique_ptr<Impl> m_impl;
 };
 

@@ -17,10 +17,39 @@ struct BufferTag;
 struct TextureTag;
 struct SamplerTag;
 struct PipelineTag;
+struct HeapTag;
 using BufferHandle = Handle<BufferTag>;
 using TextureHandle = Handle<TextureTag>;
 using SamplerHandle = Handle<SamplerTag>;
 using PipelineHandle = Handle<PipelineTag>;
+using HeapHandle = Handle<HeapTag>; // a block of GPU memory that placed resources live in
+
+// ---------------------------------------------------------------------------------------------
+// Queues
+// ---------------------------------------------------------------------------------------------
+
+// The GPU runs work from several queues at once. Graphics can do everything; compute and transfer
+// queues let compute work and uploads overlap with rendering. If the GPU has no separate queue
+// of a kind, that type maps to the graphics queue and everything still works (just without overlap).
+enum class QueueType : u8 { Graphics, Compute, Transfer, Count };
+inline constexpr u32 kQueueCount = static_cast<u32>(QueueType::Count);
+
+// A point on a queue's timeline: "everything submitted to `queue` up to `value`".
+// Waiting for a sync point is how one queue (or the CPU) waits for another's work.
+struct SyncPoint {
+    QueueType queue = QueueType::Graphics;
+    u64 value = 0; // 0 = nothing to wait for
+
+    bool isValid() const { return value != 0; }
+};
+
+// Placed resources: the caller picks the memory (a heap + offset), so resources whose lifetimes
+// don't overlap can share it (render graph aliasing).
+struct MemoryRequirements {
+    u64 size = 0;
+    u64 alignment = 1;
+    u32 memoryTypeBits = 0;
+};
 
 // Lets enum classes be used as bit flags: `Usage::A | Usage::B`, `has(flags, Usage::A)`.
 #define EMBER_ENUM_FLAGS(E)                                                                                     \
@@ -124,17 +153,19 @@ struct SamplerDesc {
     CompareOp compareOp = CompareOp::Less;
 };
 
-// What a texture is used for next. Barriers move a texture between states;
+// What a resource is used for next. Barriers move a resource between states;
 // the RHI tracks the current state and works out the layouts and sync stages.
 enum class ResourceState : u8 {
     Undefined,
-    ShaderRead,      // sampled in any shader stage
-    ShaderReadWrite, // storage image in compute
+    ShaderRead,      // sampled / read in any shader stage
+    ShaderReadWrite, // storage image or buffer written by shaders
     ColorAttachment,
-    DepthAttachment,
+    DepthAttachment, // depth test (and write)
     TransferSrc,
     TransferDst,
     Present,
+    IndirectArgument, // buffers: arguments of indirect draws/dispatches
+    IndexBuffer,      // buffers
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -196,6 +227,28 @@ struct RenderingDesc {
     ColorAttachment colors[kMaxColorAttachments];
     u32 colorCount = 0;
     DepthAttachment depth; // invalid texture = no depth
+    // Move the attachments into attachment state first. The render graph does its own barriers.
+    bool autoBarriers = true;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Uploads
+// ---------------------------------------------------------------------------------------------
+
+// One copy into a GPU resource for Device::uploadAsync. The data only has to stay alive during the call.
+struct BufferUpload {
+    BufferHandle buffer;
+    const void* data = nullptr;
+    u64 size = 0;
+    u64 offset = 0;
+};
+
+struct TextureUpload {
+    TextureHandle texture;
+    const void* data = nullptr;
+    u64 size = 0; // tightly packed texels of one mip of one layer
+    u32 mip = 0;
+    u32 layer = 0;
 };
 
 } // namespace ember::rhi

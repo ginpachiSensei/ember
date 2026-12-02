@@ -26,6 +26,7 @@ using mat3 = glm::mat3;
 using mat4 = glm::mat4;
 using quat = glm::quat;
 using uvec2 = glm::uvec2;
+using uvec3 = glm::uvec3;
 
 // Reverse-Z perspective projection with an infinite far plane: depth 1 at the near plane, 0 at infinity.
 // Spreads float depth precision evenly over distance. Use depth clear 0 and the "greater" compare.

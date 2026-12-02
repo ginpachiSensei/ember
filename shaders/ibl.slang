@@ -176,3 +176,19 @@ void csBrdfLut(uint3 id : SV_DispatchThreadID)
     }
     gStorage[NonUniformResourceIndex(pc.target)][id.xy] = float4(a, b, 0.0, 1.0) / float(sampleCount);
 }
+
+// One mip of a cube from the mip above it: a 2x2 box filter. Replaces vkCmdBlitImage, which only
+// graphics queues can run, so the whole bake can happen on the async compute queue.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csDownsampleCube(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= pc.size || id.y >= pc.size) {
+        return;
+    }
+    uint2 p = id.xy * 2;
+    uint src = NonUniformResourceIndex(pc.source);
+    float4 sum = gStorageArray[src][uint3(p, id.z)] + gStorageArray[src][uint3(p + uint2(1, 0), id.z)] +
+                 gStorageArray[src][uint3(p + uint2(0, 1), id.z)] + gStorageArray[src][uint3(p + uint2(1, 1), id.z)];
+    writeFace(id, sum.rgb * 0.25);
+}
