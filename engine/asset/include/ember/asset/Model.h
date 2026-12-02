@@ -64,7 +64,28 @@ struct Primitive {
     u32 material = 0;
     vec3 boundsMin{0.0f}; // object space
     vec3 boundsMax{0.0f};
+    u32 firstMeshlet = 0; // the same triangles, split into meshlets (see buildMeshlets)
+    u32 meshletCount = 0;
 };
+
+// Meshlets: small clusters of a primitive's triangles, the unit that GPU culling and mesh shaders
+// work on. Each is culled on its own (frustum, occlusion, and back-facing via its normal cone).
+// Sizes follow the usual mesh shader sweet spot (NVIDIA recommends 64 vertices / 124 triangles).
+inline constexpr u32 kMeshletMaxVertices = 64;
+inline constexpr u32 kMeshletMaxTriangles = 124;
+
+// Same layout as the shader struct, so the array is uploaded as is.
+struct Meshlet {
+    vec3 center; // bounding sphere, object space
+    f32 radius;
+    vec3 coneAxis;      // normal cone: all triangles face away from an eye at `e` when
+    f32 coneCutoff;     //   dot(center - e, axis) >= cutoff * |center - e| + radius  (cutoff 1: never)
+    u32 vertexOffset;   // into Model::meshletVertices
+    u32 triangleOffset; // into Model::meshletTriangles, in bytes
+    u32 vertexCount;
+    u32 triangleCount;
+};
+static_assert(sizeof(Meshlet) == 48);
 
 struct Mesh {
     u32 firstPrimitive = 0;
@@ -88,6 +109,11 @@ struct Model {
     std::vector<Image> images;
     std::string name;
 
+    // Meshlets of every primitive (see Primitive::firstMeshlet). Empty until buildMeshlets runs.
+    AssetVector<Meshlet> meshlets;
+    AssetVector<u32> meshletVertices; // per meshlet: indices into `vertices` (firstVertex already added)
+    AssetVector<u8> meshletTriangles; // per meshlet: 3 bytes per triangle, indices into its own vertex list
+
     // World-space bounds over all instances.
     vec3 boundsMin() const;
     vec3 boundsMax() const;
@@ -107,6 +133,10 @@ std::optional<HdrImage> loadHdr(const std::filesystem::path& path);
 
 // Writes tightly packed RGBA8 pixels as a PNG. Returns false (and logs) on failure.
 bool writePng(const std::filesystem::path& path, u32 width, u32 height, const u8* rgba);
+
+// Splits every primitive into meshlets (meshoptimizer) and fills Model::meshlets and friends.
+// The cooker does this offline; models made at runtime (procedural shapes) need it before upload.
+void buildMeshlets(Model& model);
 
 // --- Procedural shapes (test scenes) ---------------------------------------------------------
 u32 addMaterial(Model& model, const Material& material);

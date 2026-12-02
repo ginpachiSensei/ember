@@ -107,23 +107,127 @@ struct FrameData {
 };
 static_assert(sizeof(FrameData) == 928); // 11 matrices + 14 rows of 16 bytes
 
-struct DrawInstance {
+// --- GPU-driven rendering ------------------------------------------------------------------------
+
+inline constexpr u32 kBinOpaque = 0;
+inline constexpr u32 kBinDoubleSided = 1;
+inline constexpr u32 kBinMasked = 2;
+inline constexpr u32 kCameraBins = 3;
+inline constexpr u32 kShadowBins = 2;
+inline constexpr u32 kTaskGroupSize = 32; // meshlets per task workgroup
+
+struct Draw {
     mat4 model;
     mat4 prevModel;
+    u64 vertices;
+    u64 indices;
+    u64 materials;
+    u64 meshlets; // this primitive's first meshlet
+    u64 meshletVertices;
+    u64 meshletTriangles;
+    vec4 sphere; // world space
+    u32 materialIndex;
+    u32 meshletCount;
+    u32 firstIndex;
+    u32 indexCount;
+    u32 firstVertex;
+    u32 bin;
+    f32 maxScale;
+    u32 pad;
 };
-static_assert(sizeof(DrawInstance) == 128);
+static_assert(sizeof(Draw) == 224);
+
+inline constexpr u32 kCullViewOcclusion = 1;
+inline constexpr u32 kCullViewCone = 2;
+
+struct CullView {
+    vec4 planes[5];
+    mat4 view;
+    vec3 eye;
+    u32 flags;
+    f32 P00;
+    f32 P11;
+    f32 nearPlane;
+    u32 hizTexture;
+    vec2 hizSize;
+    u32 hizSampler;
+    u32 hizMips;
+};
+static_assert(sizeof(CullView) == 192);
+
+struct TaskItem {
+    u32 drawIndex;
+    u32 firstMeshlet;
+};
+
+struct CullStats {
+    u32 draws;
+    u32 drawsEarly;
+    u32 drawsLate;
+    u32 drawsFrustumCulled;
+    u32 drawsOccluded;
+    u32 meshletsDrawn;
+    u32 meshletsFrustumCulled;
+    u32 meshletsBackfacing;
+    u32 meshletsOccluded;
+    u32 triangles;
+    u32 pad[6];
+};
+static_assert(sizeof(CullStats) == 64);
+
+inline constexpr u32 kDrawOcclusion = 1;
+inline constexpr u32 kDrawStats = 2;
+inline constexpr u32 kDrawMeshletCulling = 4;
+inline constexpr u32 kNoCascade = 0xffffffffu;
 
 struct DrawPush {
     u64 frame;
-    u64 vertices;
-    u64 materials;
-    u64 instances;
-    u32 materialIndex;
-    u32 instanceIndex;
+    u64 draws;
+    u64 items;
+    u64 views;
+    u64 stats;
+    u32 view;
     u32 cascade;
+    u32 flags;
     u32 pad;
 };
-static_assert(sizeof(DrawPush) == 48);
+static_assert(sizeof(DrawPush) == 56);
+
+inline constexpr u32 kCullModeAll = 0;
+inline constexpr u32 kCullModeEarly = 1;
+inline constexpr u32 kCullModeLate = 2;
+
+inline constexpr u32 kCullMeshTasks = 1;
+inline constexpr u32 kCullFrustum = 2;
+inline constexpr u32 kCullStats = 4;
+inline constexpr u32 kCullWriteVisibility = 8;
+inline constexpr u32 kCullOcclusion = 16;
+inline constexpr u32 kCullClearStats = 32;
+
+struct CullPush {
+    u64 draws;
+    u64 views;
+    u64 visibility;
+    u64 args;
+    u64 items;
+    u64 stats;
+    u32 drawCount; // csClearLists: number of lists
+    u32 firstView;
+    u32 mode;
+    u32 flags;
+    u32 capacity;
+    u32 bins;
+};
+static_assert(sizeof(CullPush) == 72);
+
+struct HizPush {
+    u32 source;
+    u32 sampler;
+    u32 target;
+    f32 sourceLod;
+    uvec2 size;
+};
+static_assert(sizeof(HizPush) == 24);
 
 struct SkyPush {
     u64 frame;
@@ -155,7 +259,7 @@ struct IblPush {
 };
 static_assert(sizeof(IblPush) == 48);
 
-struct CullPush {
+struct LightCullPush {
     u64 frame;
 };
 

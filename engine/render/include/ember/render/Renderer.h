@@ -79,6 +79,7 @@ enum class DebugView : u32 {
     Cascades,
     AmbientOcclusion,
     LightComplexity, // lights per cluster
+    Meshlets,        // a color per meshlet (mesh shaders) or per draw (indirect draws)
 };
 
 struct RenderSettings {
@@ -108,18 +109,33 @@ struct RenderSettings {
     bool taa = true;
     bool bloom = true;
     f32 bloomStrength = 0.04f;
-    bool frustumCulling = true;
+
+    // GPU-driven rendering: culling runs on the GPU and writes the draw commands.
+    bool meshShaders = true;      // task + mesh shaders if the GPU has them; otherwise indirect draws
+    bool frustumCulling = true;   // skip draws (and meshlets) outside the view
+    bool occlusionCulling = true; // two-pass Hi-Z: skip what's hidden behind last frame's visible set
+    bool meshletCulling = true;   // mesh shaders: also cull each meshlet (frustum, back-facing, occluded)
 };
 
 struct RenderStats {
-    usize frameMemoryUsed = 0; // the renderer's per-frame scratch (draw list)
+    usize frameMemoryUsed = 0; // the renderer's per-frame scratch
     usize frameMemoryCapacity = 0;
-    u32 drawCalls = 0;
-    u32 triangles = 0;
-    u32 shadowDrawCalls = 0;
-    u32 culledDraws = 0;  // primitives skipped by frustum culling (camera)
+    u32 draws = 0;            // mesh primitives handed to GPU culling (camera)
+    u32 indirectCalls = 0;    // indirect draw calls recorded, all passes
     u32 lights = 0;
     u32 environmentBakes = 0; // image-based lighting bakes since start (async compute)
+    bool meshShaders = false; // which path drew the frame
+
+    // GPU culling results, read back from the GPU (so a couple of frames old). Camera only.
+    u32 drawsEarly = 0;          // drawn in the first pass (visible last frame)
+    u32 drawsLate = 0;           // drawn in the second pass (just became visible)
+    u32 drawsFrustumCulled = 0;
+    u32 drawsOccluded = 0;
+    u32 meshletsDrawn = 0;       // (mesh shaders) depth prepass, both passes
+    u32 meshletsFrustumCulled = 0;
+    u32 meshletsBackfacing = 0;
+    u32 meshletsOccluded = 0;
+    u32 triangles = 0;
 };
 
 struct RendererDesc {

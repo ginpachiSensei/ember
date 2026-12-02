@@ -341,10 +341,36 @@ void drawRenderPanel(App& app)
                          static_cast<int>(app.frameTimeIndex), "frame time (ms)", 0.0f, 33.3f, ImVec2(-1, 60));
         const render::RenderStats& stats = renderer.stats();
         ImGui::TextDisabled("%s", app.device->gpuName());
-        ImGui::TextDisabled("%u x %u  |  %u draws  |  %u shadow draws  |  %.1fk tris", app.device->backbufferWidth(),
-                            app.device->backbufferHeight(), stats.drawCalls, stats.shadowDrawCalls,
-                            static_cast<f32>(stats.triangles) / 1000.0f);
-        ImGui::TextDisabled("%u culled (frustum)  |  %u point/spot lights", stats.culledDraws, stats.lights);
+        ImGui::TextDisabled("%u x %u  |  %u point/spot lights  |  %u indirect calls", app.device->backbufferWidth(),
+                            app.device->backbufferHeight(), stats.lights, stats.indirectCalls);
+    }
+
+    if (ImGui::CollapsingHeader(ICON_FA_FILTER "  GPU culling", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const render::RenderStats& stats = renderer.stats();
+        const bool hasMeshShaders = app.device->features().meshShaders;
+        ImGui::BeginDisabled(!hasMeshShaders);
+        ImGui::Checkbox("Mesh shaders", &settings.meshShaders);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled(hasMeshShaders ? (stats.meshShaders ? "(task + mesh)" : "(indirect draws)")
+                                           : "(not supported: indirect draws)");
+        ImGui::Checkbox("Frustum", &settings.frustumCulling);
+        ImGui::SameLine();
+        ImGui::Checkbox("Occlusion (Hi-Z)", &settings.occlusionCulling);
+        ImGui::BeginDisabled(!stats.meshShaders);
+        ImGui::Checkbox("Per-meshlet culling", &settings.meshletCulling);
+        ImGui::EndDisabled();
+
+        ImGui::Text("Draws: %u", stats.draws);
+        ImGui::TextDisabled("  drawn %u early + %u late", stats.drawsEarly, stats.drawsLate);
+        ImGui::TextDisabled("  culled %u frustum, %u occluded", stats.drawsFrustumCulled, stats.drawsOccluded);
+        if (stats.meshShaders) {
+            ImGui::Text("Meshlets drawn: %u", stats.meshletsDrawn);
+            ImGui::TextDisabled("  culled %u frustum, %u occluded", stats.meshletsFrustumCulled, stats.meshletsOccluded);
+            ImGui::TextDisabled("  %u back-facing (normal cone)", stats.meshletsBackfacing);
+        }
+        ImGui::Text("Triangles: %.1fk", static_cast<f32>(stats.triangles) / 1000.0f);
+        ImGui::TextDisabled("Counts are for the camera's depth prepass.");
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_CAMERA "  Image", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -359,8 +385,9 @@ void drawRenderPanel(App& app)
         if (ImGui::Combo("Tonemapper", &tonemapper, tonemappers, IM_ARRAYSIZE(tonemappers))) {
             settings.tonemapper = static_cast<render::Tonemapper>(tonemapper);
         }
-        const char* views[] = {"Lit",    "Base color", "Normals",  "Roughness",         "Metallic",
-                               "Occlusion", "Shadow",   "Cascades", "Ambient occlusion", "Lights per cluster"};
+        const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
+                               "Metallic",  "Occlusion",  "Shadow",            "Cascades",
+                               "Ambient occlusion", "Lights per cluster", "Meshlets"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);
@@ -368,8 +395,6 @@ void drawRenderPanel(App& app)
         ImGui::Checkbox("TAA", &settings.taa);
         ImGui::SameLine();
         ImGui::Checkbox("Bloom", &settings.bloom);
-        ImGui::SameLine();
-        ImGui::Checkbox("Frustum culling", &settings.frustumCulling);
         if (settings.bloom) {
             ImGui::SliderFloat("Bloom strength", &settings.bloomStrength, 0.0f, 0.3f, "%.3f");
         }

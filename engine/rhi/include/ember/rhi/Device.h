@@ -129,6 +129,12 @@ public:
 
     const char* gpuName() const;
 
+    // Optional GPU features, enabled when the GPU has them.
+    struct Features {
+        bool meshShaders = false; // VK_EXT_mesh_shader: task + mesh shader pipelines
+    };
+    const Features& features() const;
+
     struct MemoryUsage {
         u64 usedBytes = 0;   // allocated by this process in GPU-local memory
         u64 budgetBytes = 0; // what the OS says this process can use before things slow down

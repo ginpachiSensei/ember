@@ -174,6 +174,9 @@ bool writeCookedModel(const std::filesystem::path& path, const Model& model)
         w.string(image.name);
         w.array(image.pixels);
     }
+    w.array(model.meshlets);
+    w.array(model.meshletVertices);
+    w.array(model.meshletTriangles);
     if (!w.ok()) {
         EMBER_LOG_ERROR("Failed writing {}", path.string());
     }
@@ -232,6 +235,9 @@ std::optional<Model> readCookedModel(const std::filesystem::path& path)
         r.array(image.pixels);
         model.images.push_back(std::move(image));
     }
+    r.array(model.meshlets);
+    r.array(model.meshletVertices);
+    r.array(model.meshletTriangles);
     if (!r.ok()) {
         EMBER_LOG_ERROR("{} is truncated or corrupt", path.string());
         return std::nullopt;

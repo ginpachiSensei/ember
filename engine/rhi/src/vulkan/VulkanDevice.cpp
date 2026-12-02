@@ -490,17 +490,35 @@ bool Device::Impl::createDevice()
         queueInfos.push_back(info);
     }
 
-    FeatureChain features;
-    features.request();
+    FeatureChain chain;
+    chain.request();
 
-    const char* extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+
+    // Optional: mesh shaders (task + mesh stages). Without them the renderer uses indirect draws.
+    VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (hasDeviceExtension(gpu, VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+        VkPhysicalDeviceMeshShaderFeaturesEXT supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supported;
+        vkGetPhysicalDeviceFeatures2(gpu, &query);
+        if (supported.taskShader && supported.meshShader) {
+            meshFeatures.taskShader = VK_TRUE;
+            meshFeatures.meshShader = VK_TRUE;
+            chain.v13.pNext = &meshFeatures;
+            extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+            features.meshShaders = true;
+            shaderStages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+        }
+    }
+    EMBER_LOG_INFO("Mesh shaders: {}", features.meshShaders ? "yes" : "no (indirect draws instead)");
 
     VkDeviceCreateInfo createInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    createInfo.pNext = &features.core;
+    createInfo.pNext = &chain.core;
     createInfo.queueCreateInfoCount = static_cast<u32>(queueInfos.size());
     createInfo.pQueueCreateInfos = queueInfos.data();
-    createInfo.enabledExtensionCount = 1;
-    createInfo.ppEnabledExtensionNames = extensions;
+    createInfo.enabledExtensionCount = static_cast<u32>(extensions.size());
+    createInfo.ppEnabledExtensionNames = extensions.data();
 
     const VkResult result = vkCreateDevice(gpu, &createInfo, nullptr, &device);
     if (result != VK_SUCCESS) {
@@ -1191,6 +1209,11 @@ void Device::waitIdle()
 const char* Device::gpuName() const
 {
     return m_impl->gpuProperties.deviceName;
+}
+
+const Device::Features& Device::features() const
+{
+    return m_impl->features;
 }
 
 Device::MemoryUsage Device::gpuMemory() const

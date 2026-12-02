@@ -36,6 +36,16 @@ public:
                      u32 firstInstance = 0);
     void dispatch(u32 groupsX, u32 groupsY = 1, u32 groupsZ = 1);
 
+    // GPU-driven draws: the arguments come from buffers the GPU wrote (state IndirectArgument).
+    // Up to maxDraws DrawIndirectCommands, `stride` bytes apart from `offset`; how many is read from
+    // `count` at countOffset (a u32).
+    void drawIndirectCount(BufferHandle args, u64 offset, BufferHandle count, u64 countOffset, u32 maxDraws,
+                           u32 stride = sizeof(DrawIndirectCommand));
+    // Mesh shading: launches task shader workgroups (or mesh shader ones, without a task shader).
+    void drawMeshTasks(u32 groupsX, u32 groupsY = 1, u32 groupsZ = 1);
+    // One DrawMeshTasksIndirectCommand at `offset`.
+    void drawMeshTasksIndirect(BufferHandle args, u64 offset);
+
     // Barriers are collected and recorded together just before the next command that needs them.
     //
     // Moves a texture to a new state (layout + memory dependency). No-op if it's already in a read-only

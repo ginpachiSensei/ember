@@ -162,6 +162,11 @@ struct Device::Impl {
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties gpuProperties{};
     u32 graphicsFamily = 0;
+    Device::Features features;
+    // Every shader stage the device has enabled (task/mesh only with mesh shaders): what barriers
+    // for "shader read/write" wait on.
+    VkPipelineStageFlags2 shaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
     VkDevice device = VK_NULL_HANDLE;
     VkQueue graphicsQueue = VK_NULL_HANDLE;

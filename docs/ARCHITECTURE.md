@@ -91,6 +91,9 @@ Each module is one static library target: `ember::core`, `ember::platform`, `emb
   returns a `SyncPoint`; `addFrameWait` makes the frame's graphics work wait on it.
 - **Placed resources**: `createHeap` + `createPlacedTexture/Buffer` put resources at chosen offsets
   in one memory block (VMA aliasing), which is what render graph aliasing needs.
+- **Optional features** (`Device::features()`): mesh shaders (`VK_EXT_mesh_shader`, task + mesh
+  stages) are enabled when the GPU has them; the renderer falls back to indirect draws otherwise.
+  Samplers can do min/max reduction (`SamplerDesc::reduction`), which the Hi-Z pyramid uses.
 - The backend is chosen at compile time, so draws don't go through virtual calls.
 
 `rhi::Device` owns the instance, device, swapchain, frame sync and every resource. Resources are handles; destroying one is deferred until the GPU has finished the frames that could use it.
@@ -118,16 +121,37 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
 
   ```
   [IBL bake, only when the sky changes]   [light culling: lights -> 16x9x24 clusters]
-  depth prepass -> view depth -> [SSAO -> SSAO blur]
-                                  shadow cascades (4 in one atlas)       <- overlaps SSAO
-  main pass (sun + CSM, clustered lights, IBL x SSAO; writes HDR + motion vectors), sky
+  cull (early) -> depth prepass (early) -> Hi-Z pyramid -> cull (late) -> depth prepass (late)
+  -> view depth -> [SSAO -> SSAO blur]
+                   [cull (shadows)] -> shadow cascades (4 in one atlas)   <- overlaps SSAO
+  main pass (early + late lists; sun + CSM, clustered lights, IBL x SSAO; writes HDR + motion vectors), sky
   -> TAA (history ping-pong) -> bloom (half-res mip chain) -> auto exposure (histogram) -> tonemap -> ImGui
   ```
 
   The depth prepass lets the main pass test GreaterEqual without writing depth, so each pixel is
-  shaded once. Draws are frustum-culled per view (camera, each cascade) on the CPU using bounding
-  spheres. Per-draw transforms (this frame's and last frame's, for motion vectors) live in a
-  per-frame instance buffer; push constants only carry addresses and indices.
+  shaded once. Push constants only carry addresses and indices.
+- **GPU-driven drawing** (Phase 5). The CPU writes one `gpu::Draw` per primitive instance (transforms,
+  this frame's and last frame's, buffer addresses, world bounding sphere, bin) and does no culling.
+  - *Culling* (`cull.slang`) tests every draw against every view (camera, each cascade) and appends
+    the survivors to **draw lists**, one per view and bin (opaque / double-sided / masked; shadows:
+    opaque / masked). A list is a 16-byte header (dispatch size + requested count) in an args buffer
+    plus items in a separate buffer, so a draw pass can read one as indirect arguments and the other
+    as shader data.
+  - *Two-pass occlusion* (camera only): a per-draw visibility bit persists across frames. The early
+    pass draws what was visible last frame; its depth builds a **Hi-Z pyramid** (min-reduction
+    sampler, reverse-Z, power-of-two size); the late pass tests every draw's projected sphere against
+    it, draws the newly visible ones and rewrites the visibility bits.
+  - *Mesh shader path*: models are split into **meshlets** (meshoptimizer, 64 vertices / 124
+    triangles, with bounding spheres and normal cones), built by the cooker or at upload. Cull passes
+    emit task items of up to 32 meshlets; each task workgroup culls its meshlets (frustum, normal
+    cone, Hi-Z) and launches one mesh workgroup per survivor. Each task/mesh entry point gets its own
+    `.slang` file: with several `TaskPayloadWorkgroupEXT` variables in one SPIR-V module, the NVIDIA
+    driver hands mesh shaders an unwritten payload (device lost, validation silent).
+  - *Indirect path* (no mesh shaders): the same lists hold `DrawIndirectCommand`s for
+    `drawIndirectCount`; vertex shaders pull indices and vertices themselves and get the draw index
+    from `firstInstance`.
+  - Culling counters go to a readback buffer and show up a frame-slot later in the editor's
+    "GPU culling" panel; the Meshlets debug view (10) colors each meshlet.
   The editor's Engine panel shows the compiled graph and can export it as Graphviz.
 - **Lighting units**: the sun and IBL are in arbitrary relative units; auto exposure meters the
   scene (10th-90th percentile of log luminance) and maps it to middle grey, then "Compensation (EV)"
@@ -148,7 +172,7 @@ Fixed timestep for simulation, variable for rendering. Sync points: *extract* an
 
 ```
 content/ (glb/gltf/hdr + .meta Guid) -> ember_cooker -> build/cooked/<guid>.emodel|.eenv + manifest.json -> AssetManager
-                                          (mip chains now; meshlets,     (skips sources whose content     (loads on worker threads,
+                                          (mip chains, meshlets now;     (skips sources whose content     (loads on worker threads,
                                            LODs, BC7 later)               hash didn't change)              ref counts, hot reload)
 ```
 

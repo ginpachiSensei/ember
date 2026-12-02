@@ -38,9 +38,9 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 - [x] TAA, bloom, SSAO (async compute), histogram auto-exposure
 
 ## Phase 5: GPU-driven rendering (base for Nanite)
-- [ ] Meshlets (meshoptimizer)
-- [ ] GPU frustum + two-pass Hi-Z occlusion culling
-- [ ] Indirect draws / mesh shaders
+- [x] Meshlets (meshoptimizer: 64 verts / 124 tris, bounding spheres + normal cones, cooked)
+- [x] GPU frustum + two-pass Hi-Z occlusion culling (camera; cascades frustum-culled on async compute)
+- [x] Indirect draws / mesh shaders (task shaders cull meshlets; drawIndirectCount fallback)
 
 ## Phase 6: Virtualized geometry (Nanite core)
 - [ ] Visibility buffer + material resolve

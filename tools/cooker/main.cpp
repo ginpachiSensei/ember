@@ -5,7 +5,7 @@
 // For every supported file under --content it:
 //   1. makes sure a .meta file with a permanent Guid sits next to it (creating one if needed),
 //   2. hashes the source; if the manifest says that exact content was already cooked, skips it,
-//   3. otherwise imports it, precomputes everything the runtime would otherwise do (mip chains, ...)
+//   3. otherwise imports it, precomputes everything the runtime would otherwise do (mip chains, meshlets)
 //      and writes <out>/<guid>.<ext>,
 //   4. writes <out>/manifest.json.
 // Files are cooked in parallel on the job system.
@@ -28,7 +28,7 @@ namespace fs = std::filesystem;
 namespace {
 
 // Bump when the cooked output changes, so everything re-cooks once.
-constexpr u32 kCookerVersion = 1;
+constexpr u32 kCookerVersion = 2; // 2: meshlets
 
 struct Task {
     fs::path source;      // absolute
@@ -48,6 +48,7 @@ bool cook(const Task& task, const fs::path& outDir)
             return false;
         }
         generateMipChains(*model);
+        buildMeshlets(*model);
         return writeCookedModel(output, *model);
     }
     if (task.meta.type == AssetType::Environment) {

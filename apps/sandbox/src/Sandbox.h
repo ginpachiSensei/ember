@@ -31,6 +31,8 @@ struct Options {
     std::optional<std::array<f32, 5>> camera;
     std::optional<std::array<f32, 2>> sun;
     u32 debugView = 0;
+    bool meshShaders = true;
+    bool occlusionCulling = true;
 };
 
 struct FlyCamera {

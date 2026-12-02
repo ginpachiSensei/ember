@@ -11,7 +11,10 @@
 //   --capture-ui         include the editor UI in the --capture screenshot
 //   --no-validation      run Debug builds without the Vulkan validation layer
 //   --camera x,y,z,yaw,pitch   start camera (degrees)       --sun azimuth,elevation (degrees)
-//   --view <n>           debug view (0 lit, 1 base color, 2 normals, 3 roughness, 4 metallic, 5 AO, 6 shadow)
+//   --view <n>           debug view (0 lit, 1 base color, 2 normals, 3 roughness, 4 metallic, 5 AO, 6 shadow,
+//                        7 cascades, 8 SSAO, 9 lights per cluster, 10 meshlets)
+//   --no-mesh-shaders    draw with vertex shaders + indirect draws even if mesh shaders are available
+//   --no-occlusion       GPU frustum culling only (no two-pass Hi-Z occlusion culling)
 
 #include "Sandbox.h"
 
@@ -71,6 +74,10 @@ Options parseOptions(int argc, char** argv)
             options.debugView = static_cast<u32>(std::stoul(argv[++i]));
         } else if (arg == "--no-validation") {
             options.validation = false;
+        } else if (arg == "--no-mesh-shaders") {
+            options.meshShaders = false;
+        } else if (arg == "--no-occlusion") {
+            options.occlusionCulling = false;
         } else {
             EMBER_LOG_WARN("Unknown argument '{}'", arg);
         }
@@ -365,6 +372,8 @@ int main(int argc, char** argv)
         return 1;
     }
     app.renderer->settings().debugView = static_cast<render::DebugView>(options.debugView);
+    app.renderer->settings().meshShaders = options.meshShaders;
+    app.renderer->settings().occlusionCulling = options.occlusionCulling;
 
     app.jobs = std::make_unique<JobSystem>();
     app.assets = std::make_unique<asset::AssetManager>(

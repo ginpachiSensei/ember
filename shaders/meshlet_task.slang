@@ -1,0 +1,77 @@
+// Task shader for the mesh shading path: culls meshlets, launches mesh workgroups for the survivors.
+//
+// A culling pass (cull.slang) has already turned each visible Draw into task items of up to 32
+// meshlets each. One task workgroup = one item: each of its 32 threads tests one meshlet
+// (frustum, normal cone, Hi-Z occlusion) and the survivors go to the mesh shaders (meshlet.slang,
+// meshlet_depth.slang), one mesh workgroup per meshlet. One entry point per file: see
+// core/Meshlet.slang.
+
+#include "core/Meshlet.slang"
+
+groupshared Payload sPayload;
+groupshared uint sCount;
+groupshared uint sFrustumCulled;
+groupshared uint sBackfacing;
+groupshared uint sOccluded;
+groupshared uint sTriangles;
+
+[shader("amplification")]
+[numthreads(TASK_GROUP_SIZE, 1, 1)]
+void tsMain(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    TaskItem item = pc.items[groupId.x];
+    Draw draw = pc.draws[item.drawIndex];
+    if (lane == 0) {
+        sCount = 0;
+        sFrustumCulled = 0;
+        sBackfacing = 0;
+        sOccluded = 0;
+        sTriangles = 0;
+        sPayload.drawIndex = item.drawIndex;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint index = item.firstMeshlet + lane;
+    if (index < draw.meshletCount) {
+        Meshlet m = draw.meshlets[index];
+        bool visible = true;
+        if ((pc.flags & DRAW_MESHLET_CULLING) != 0) {
+            CullView view = pc.views[pc.view];
+            float3 center = mul(draw.model, float4(m.center, 1.0)).xyz;
+            float radius = m.radius * draw.maxScale;
+            if (!sphereInFrustum(view, float4(center, radius))) {
+                visible = false;
+                InterlockedAdd(sFrustumCulled, 1);
+            }
+            // Normal cone: every triangle faces away from the eye. Only for back-face-culled draws.
+            if (visible && (view.flags & CULL_VIEW_CONE) != 0 && draw.bin == BIN_OPAQUE) {
+                float3 axis = normalize(mul((float3x3)draw.model, m.coneAxis));
+                float3 toCenter = center - view.eye;
+                if (dot(toCenter, axis) >= m.coneCutoff * length(toCenter) + radius) {
+                    visible = false;
+                    InterlockedAdd(sBackfacing, 1);
+                }
+            }
+            if (visible && (pc.flags & DRAW_OCCLUSION) != 0 && sphereOccluded(view, center, radius)) {
+                visible = false;
+                InterlockedAdd(sOccluded, 1);
+            }
+        }
+        if (visible) {
+            uint slot;
+            InterlockedAdd(sCount, 1, slot);
+            sPayload.meshlets[slot] = index;
+            InterlockedAdd(sTriangles, m.triangleCount);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0 && (pc.flags & DRAW_STATS) != 0) {
+        InterlockedAdd(pc.stats->meshletsDrawn, sCount);
+        InterlockedAdd(pc.stats->meshletsFrustumCulled, sFrustumCulled);
+        InterlockedAdd(pc.stats->meshletsBackfacing, sBackfacing);
+        InterlockedAdd(pc.stats->meshletsOccluded, sOccluded);
+        InterlockedAdd(pc.stats->triangles, sTriangles);
+    }
+    DispatchMesh(sCount, 1, 1, sPayload);
+}

@@ -11,13 +11,10 @@ struct StateInfo {
     VkAccessFlags2 access;
 };
 
-constexpr VkPipelineStageFlags2 kShaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-                                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-
 // Layout (textures only), stages and memory accesses of a resource in a state.
 // storage: the texture has storage usage, so it stays in GENERAL whenever shaders touch it.
-StateInfo stateInfo(ResourceState state, bool storage, bool buffer)
+// shaderStages: every shader stage the device has (Device::Impl::shaderStages).
+StateInfo stateInfo(VkPipelineStageFlags2 shaderStages, ResourceState state, bool storage, bool buffer)
 {
     const VkAccessFlags2 shaderRead =
         buffer ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
@@ -25,9 +22,9 @@ StateInfo stateInfo(ResourceState state, bool storage, bool buffer)
     case ResourceState::Undefined:
         return {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
     case ResourceState::ShaderRead:
-        return {storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kShaderStages, shaderRead};
+        return {storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, shaderStages, shaderRead};
     case ResourceState::ShaderReadWrite:
-        return {VK_IMAGE_LAYOUT_GENERAL, kShaderStages, shaderRead | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        return {VK_IMAGE_LAYOUT_GENERAL, shaderStages, shaderRead | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
     case ResourceState::ColorAttachment:
         return {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
@@ -119,7 +116,7 @@ void addImageBarrier(CommandList::Impl& list, VulkanTexture& t, StateInfo from, 
                      ResourceState newState)
 {
     const bool storage = has(t.desc.usage, TextureUsage::Storage);
-    const StateInfo to = stateInfo(newState, storage, false);
+    const StateInfo to = stateInfo(list.device->shaderStages, newState, storage, false);
     const Queue& queue = list.device->queue(list.queue);
 
     VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -153,7 +150,7 @@ void CommandList::barrier(TextureHandle handle, ResourceState newState)
         return;
     }
     // Write-after-write in the same state still needs a dependency (e.g. two compute passes on one image).
-    const StateInfo from = stateInfo(t.state, has(t.desc.usage, TextureUsage::Storage), false);
+    const StateInfo from = stateInfo(m_impl->device->shaderStages, t.state, has(t.desc.usage, TextureUsage::Storage), false);
     addImageBarrier(*m_impl, t, from, t.state, newState);
 }
 
@@ -164,7 +161,7 @@ void CommandList::discard(TextureHandle handle, ResourceState newState, std::spa
     StateInfo from{VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
     bool anyWrite = false;
     for (ResourceState previous : aliased) {
-        const StateInfo info = stateInfo(previous, true, false);
+        const StateInfo info = stateInfo(m_impl->device->shaderStages, previous, true, false);
         from.stages |= info.stages;
         if (!isReadOnly(previous)) {
             from.access |= info.access;
@@ -180,8 +177,8 @@ void CommandList::barrier(BufferHandle handle, ResourceState newState)
     if (b.state == newState && isReadOnly(newState)) {
         return;
     }
-    const StateInfo from = stateInfo(b.state, false, true);
-    const StateInfo to = stateInfo(newState, false, true);
+    const StateInfo from = stateInfo(m_impl->device->shaderStages, b.state, false, true);
+    const StateInfo to = stateInfo(m_impl->device->shaderStages, newState, false, true);
     const Queue& queue = m_impl->device->queue(m_impl->queue);
 
     VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
@@ -325,6 +322,30 @@ void CommandList::dispatch(u32 groupsX, u32 groupsY, u32 groupsZ)
 {
     m_impl->flushBarriers();
     vkCmdDispatch(m_impl->cmd, groupsX, groupsY, groupsZ);
+}
+
+void CommandList::drawIndirectCount(BufferHandle args, u64 offset, BufferHandle count, u64 countOffset, u32 maxDraws,
+                                    u32 stride)
+{
+    EMBER_ASSERT(m_impl->imageBarriers.empty() && m_impl->bufferBarriers.empty());
+    Device::Impl& d = *m_impl->device;
+    vkCmdDrawIndirectCount(m_impl->cmd, d.buffer(args).buffer, offset, d.buffer(count).buffer, countOffset, maxDraws,
+                           stride);
+}
+
+void CommandList::drawMeshTasks(u32 groupsX, u32 groupsY, u32 groupsZ)
+{
+    EMBER_ASSERT(m_impl->device->features.meshShaders);
+    EMBER_ASSERT(m_impl->imageBarriers.empty() && m_impl->bufferBarriers.empty());
+    vkCmdDrawMeshTasksEXT(m_impl->cmd, groupsX, groupsY, groupsZ);
+}
+
+void CommandList::drawMeshTasksIndirect(BufferHandle args, u64 offset)
+{
+    EMBER_ASSERT(m_impl->device->features.meshShaders);
+    EMBER_ASSERT(m_impl->imageBarriers.empty() && m_impl->bufferBarriers.empty());
+    vkCmdDrawMeshTasksIndirectEXT(m_impl->cmd, m_impl->device->buffer(args).buffer, offset, 1,
+                                  sizeof(DrawMeshTasksIndirectCommand));
 }
 
 void CommandList::copyBuffer(BufferHandle src, u64 srcOffset, BufferHandle dst, u64 dstOffset, u64 size)
