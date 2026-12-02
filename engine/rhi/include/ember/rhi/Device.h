@@ -8,6 +8,8 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace ember::rhi {
 
@@ -146,6 +148,16 @@ public:
         u32 submissions = 0; // queue submissions (all queues)
     };
     FrameStats lastFrameStats() const; // of the last finished frame
+
+    // GPU time of each CommandList::beginTimer/endTimer pair of the newest frame the GPU finished
+    // (kFramesInFlight frames old), in recording order. Queues that can't write timestamps are left out.
+    struct GpuTiming {
+        std::string name;
+        QueueType queue = QueueType::Graphics;
+        u32 depth = 0; // nesting level
+        f32 ms = 0.0f;
+    };
+    const std::vector<GpuTiming>& gpuTimings() const;
 
     struct Impl;
 

@@ -745,6 +745,7 @@ void RenderGraph::recordPass(u32 passIndex, CommandList& cmd)
 {
     const Pass& pass = m_passes[passIndex];
     ScopedLabel label(cmd, pass.name);
+    cmd.beginTimer(pass.name); // per-pass GPU time (Device::gpuTimings)
 
     // Barriers. A transient texture's first use throws its old contents away and waits for the
     // resources that used the same memory before it.
@@ -789,6 +790,7 @@ void RenderGraph::recordPass(u32 passIndex, CommandList& cmd)
     if (raster) {
         cmd.endRendering();
     }
+    cmd.endTimer();
 }
 
 void RenderGraph::execute(CommandList& mainList)

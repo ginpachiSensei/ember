@@ -1176,6 +1176,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     const u32 drawCount = drawInfo.count;
     const bool meshShaders = settings.meshShaders && device.features().meshShaders;
     const bool occlusion = settings.occlusionCulling;
+    const RGQueue asyncQueue = settings.asyncCompute ? RGQueue::AsyncCompute : RGQueue::Graphics;
     r.stats.draws = drawCount;
     r.stats.meshShaders = meshShaders;
     // Items per draw list: enough for every draw (or every task group) to land in the same list.
@@ -1319,7 +1320,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
 
     // Light culling (async compute): which lights touch each cluster.
     RGBuffer clusters;
-    graph.addPass("Light culling", RGQueue::AsyncCompute,
+    graph.addPass("Light culling", asyncQueue,
                   [&](RGBuilder& b) {
                       b.read(lightBuffer);
                       clusters = b.createBuffer("Light clusters", u64(kClusterCount) * kClusterStride * sizeof(u32));
@@ -1493,7 +1494,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         shadow.push.mode = gpu::kCullModeAll;
         shadow.push.firstView = 1;
         shadow.push.bins = gpu::kShadowBins;
-        addCullPass("Cull (shadows)", RGQueue::AsyncCompute, shadow);
+        addCullPass("Cull (shadows)", asyncQueue, shadow);
     }
 
     // Linear view depth: read by SSAO (on the compute queue) and TAA.
@@ -1522,7 +1523,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         ao = graph.createTexture("SSAO", {.width = width, .height = height, .format = kAoFormat});
         const f32 radius = settings.ssaoRadius;
         const f32 intensity = settings.ssaoIntensity;
-        graph.addPass("SSAO", RGQueue::AsyncCompute,
+        graph.addPass("SSAO", asyncQueue,
                       [&](RGBuilder& b) {
                           b.read(viewDepth);
                           b.write(aoRaw);
@@ -1539,7 +1540,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           ctx.cmd.pushConstants(push);
                           ctx.cmd.dispatch(groups(size.x), groups(size.y));
                       });
-        graph.addPass("SSAO blur", RGQueue::AsyncCompute,
+        graph.addPass("SSAO blur", asyncQueue,
                       [&](RGBuilder& b) {
                           b.read(aoRaw);
                           b.read(viewDepth);

@@ -98,6 +98,11 @@ void drawScenePanel(App& app)
     if (ImGui::Button(ICON_FA_ROTATE_LEFT " Reset")) {
         buildDefaultScene(app);
     }
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_FA_CITY " Stress")) {
+        buildStressScene(app, 48);
+    }
+    ImGui::SetItemTooltip("Replace the scene with a 48 x 48 block city (~5.5k draws) to load GPU culling");
     ImGui::Separator();
 
     std::vector<scene::Entity> roots;
@@ -341,8 +346,45 @@ void drawRenderPanel(App& app)
                          static_cast<int>(app.frameTimeIndex), "frame time (ms)", 0.0f, 33.3f, ImVec2(-1, 60));
         const render::RenderStats& stats = renderer.stats();
         ImGui::TextDisabled("%s", app.device->gpuName());
-        ImGui::TextDisabled("%u x %u  |  %u point/spot lights  |  %u indirect calls", app.device->backbufferWidth(),
-                            app.device->backbufferHeight(), stats.lights, stats.indirectCalls);
+        ImGui::TextDisabled("%u x %u  |  %u point/spot lights", app.device->backbufferWidth(),
+                            app.device->backbufferHeight(), stats.lights);
+        ImGui::TextDisabled("%u indirect calls", stats.indirectCalls);
+    }
+
+    if (ImGui::CollapsingHeader(ICON_FA_STOPWATCH "  GPU time per pass")) {
+        f32 graphics = 0.0f;
+        f32 compute = 0.0f;
+        for (const PassTime& p : app.passTimes) {
+            if (p.depth == 0) {
+                (p.queue == rhi::QueueType::Graphics ? graphics : compute) += p.smoothedMs;
+            }
+        }
+        ImGui::Checkbox("Async compute", &settings.asyncCompute);
+        ImGui::SetItemTooltip("Off: compute passes run on the graphics queue, so the times add up");
+        ImGui::Text("Graphics: %.2f ms", graphics);
+        ImGui::Text("Async compute: %.2f ms", compute);
+        if (ImGui::BeginTable("##gputimes", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+            for (const PassTime& p : app.passTimes) {
+                ImGui::TableNextColumn();
+                const f32 indent = static_cast<f32>(p.depth) * 12.0f; // Indent(0) would use the default width
+                if (indent > 0.0f) {
+                    ImGui::Indent(indent);
+                }
+                if (p.queue == rhi::QueueType::Graphics) {
+                    ImGui::TextUnformatted(p.name.c_str());
+                } else {
+                    ImGui::TextDisabled("%s (async)", p.name.c_str());
+                }
+                if (indent > 0.0f) {
+                    ImGui::Unindent(indent);
+                }
+                ImGui::TableNextColumn();
+                ImGui::Text("%.3f", p.smoothedMs);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TextDisabled("Smoothed. Passes overlapping async");
+        ImGui::TextDisabled("compute include each other's time.");
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_FILTER "  GPU culling", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -370,7 +412,7 @@ void drawRenderPanel(App& app)
             ImGui::TextDisabled("  %u back-facing (normal cone)", stats.meshletsBackfacing);
         }
         ImGui::Text("Triangles: %.1fk", static_cast<f32>(stats.triangles) / 1000.0f);
-        ImGui::TextDisabled("Counts are for the camera's depth prepass.");
+        ImGui::TextDisabled("Counts: the camera's depth prepass.");
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_CAMERA "  Image", ImGuiTreeNodeFlags_DefaultOpen)) {

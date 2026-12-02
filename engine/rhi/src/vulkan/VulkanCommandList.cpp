@@ -402,6 +402,39 @@ void CommandList::endLabel()
     }
 }
 
+void CommandList::beginTimer(const char* name)
+{
+    Device::Impl& d = *m_impl->device;
+    FrameData& frame = d.frames[d.frameIndex];
+    const u32 queue = static_cast<u32>(m_impl->queue);
+    const bool timed = m_impl->frameList && d.timestampPeriodNs > 0.0f && queue < kFrameQueues &&
+                       d.timestampMask[queue] != 0 && frame.queriesUsed + 2 <= kMaxTimestamps;
+    if (!timed) {
+        m_impl->openTimers.push_back(~0u);
+        return;
+    }
+    const u32 query = frame.queriesUsed;
+    frame.queriesUsed += 2;
+    m_impl->openTimers.push_back(static_cast<u32>(frame.timers.size()));
+    frame.timers.push_back({name, m_impl->queue, static_cast<u32>(m_impl->openTimers.size() - 1), query});
+    // ALL_COMMANDS: the stamp is written once everything recorded before it has finished.
+    vkCmdWriteTimestamp2(m_impl->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.timestamps, query);
+}
+
+void CommandList::endTimer()
+{
+    EMBER_ASSERT(!m_impl->openTimers.empty());
+    const u32 timer = m_impl->openTimers.back();
+    m_impl->openTimers.pop_back();
+    if (timer == ~0u) {
+        return;
+    }
+    Device::Impl& d = *m_impl->device;
+    FrameData& frame = d.frames[d.frameIndex];
+    m_impl->flushBarriers(); // pending barriers belong to the timed work
+    vkCmdWriteTimestamp2(m_impl->cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.timestamps, frame.timers[timer].query + 1);
+}
+
 QueueType CommandList::queue() const
 {
     return m_impl->queue;

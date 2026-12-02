@@ -115,6 +115,10 @@ struct RenderSettings {
     bool frustumCulling = true;   // skip draws (and meshlets) outside the view
     bool occlusionCulling = true; // two-pass Hi-Z: skip what's hidden behind last frame's visible set
     bool meshletCulling = true;   // mesh shaders: also cull each meshlet (frustum, back-facing, occluded)
+
+    // Light culling, shadow culling and SSAO run on the compute queue, overlapping graphics work.
+    // Off: they run on the graphics queue, which makes per-pass GPU times add up (no overlap).
+    bool asyncCompute = true;
 };
 
 struct RenderStats {

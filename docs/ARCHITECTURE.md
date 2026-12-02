@@ -28,7 +28,7 @@ Conventions: engine code doesn't throw exceptions (it returns errors or fails fa
 
 ```
 apps/        sandbox, editor, game
-runtime      engine loop, world, system scheduling          (planned)
+runtime      engine loop, world, system scheduling          (planned: docs/design/runtime-module.md)
 render       render graph; forward PBR renderer: shadows, IBL (async compute), sky, tonemap; shader hot reload
 physics / audio / anim                                      (planned)
 scene        EnTT world: transforms, hierarchy, scene files
@@ -94,6 +94,10 @@ Each module is one static library target: `ember::core`, `ember::platform`, `emb
 - **Optional features** (`Device::features()`): mesh shaders (`VK_EXT_mesh_shader`, task + mesh
   stages) are enabled when the GPU has them; the renderer falls back to indirect draws otherwise.
   Samplers can do min/max reduction (`SamplerDesc::reduction`), which the Hi-Z pyramid uses.
+- **GPU timers**: `CommandList::beginTimer/endTimer` write timestamps into a query pool per frame
+  slot. When the slot comes around again (its fence has passed), the device reads them back and
+  resets the pool from the CPU (`hostQueryReset`). `Device::gpuTimings()` returns them. The render
+  graph times every pass, and the editor's "GPU time per pass" panel shows the results.
 - The backend is chosen at compile time, so draws don't go through virtual calls.
 
 `rhi::Device` owns the instance, device, swapchain, frame sync and every resource. Resources are handles; destroying one is deferred until the GPU has finished the frames that could use it.
@@ -152,6 +156,23 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     from `firstInstance`.
   - Culling counters go to a readback buffer and show up a frame-slot later in the editor's
     "GPU culling" panel; the Meshlets debug view (10) colors each meshlet.
+  - *At scale*: `--stress 64` builds a 64 x 64 block city: 9,901 draws, 288k meshlets, 26.8M
+    triangles. From the street-level start camera, frustum culling removes 22% of the draws and Hi-Z
+    occlusion 73%. With meshlet culling as well, the depth prepass draws 476k triangles (56x fewer).
+    Median GPU times on an RTX 4060 at 1600 x 900 (no vsync, no async compute; sum of the passes):
+
+    | Culling                         | Mesh shaders | Indirect draws |
+    |---------------------------------|--------------|----------------|
+    | none                            | 16.7 ms      | 32.3 ms        |
+    | frustum                         | 9.2 ms       | 17.6 ms        |
+    | frustum + occlusion             | 4.2 ms       | 4.5 ms (all)   |
+    | + per-meshlet (cone, Hi-Z)      | 3.9 ms       | n/a            |
+
+    Most of the frustum win is in the shadow cascades (7.6 to 1.0 ms), whose views are small; the
+    camera passes mostly gain from occlusion (depth prepass 3.4 to 0.15 ms). Light frames leave the
+    GPU waiting on the CPU, where it clocks down, so the cheap configurations measure slow; the
+    gaps are bigger at equal clocks. Captures are identical across all of them (within 2/255), so
+    nothing visible is ever culled.
   The editor's Engine panel shows the compiled graph and can export it as Graphviz.
 - **Lighting units**: the sun and IBL are in arbitrary relative units; auto exposure meters the
   scene (10th-90th percentile of log luminance) and maps it to middle grey, then "Compensation (EV)"

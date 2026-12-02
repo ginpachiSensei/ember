@@ -70,6 +70,12 @@ public:
     void beginLabel(const char* name);
     void endLabel();
 
+    // Measures the GPU time of the commands between the two calls (they nest). Only frame lists
+    // are timed (beginFrame / acquireCommandList); elsewhere the calls do nothing. The results
+    // come back a few frames later through Device::gpuTimings.
+    void beginTimer(const char* name);
+    void endTimer();
+
     QueueType queue() const; // which queue this list will be submitted to
 
     struct Impl;
