@@ -498,13 +498,17 @@ bool Device::Impl::createDevice()
     std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
     // Optional: mesh shaders (task + mesh stages). Without them the renderer uses indirect draws.
+    // They come with geometryShader: the visibility buffer's mesh shader writes each triangle's id as
+    // gl_PrimitiveID, and SPIR-V only allows reading that in a fragment shader under the Geometry
+    // capability. Every desktop GPU with mesh shaders has it.
     VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     if (hasDeviceExtension(gpu, VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
         VkPhysicalDeviceMeshShaderFeaturesEXT supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
         VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         query.pNext = &supported;
         vkGetPhysicalDeviceFeatures2(gpu, &query);
-        if (supported.taskShader && supported.meshShader) {
+        if (supported.taskShader && supported.meshShader && query.features.geometryShader) {
+            chain.core.features.geometryShader = VK_TRUE;
             meshFeatures.taskShader = VK_TRUE;
             meshFeatures.meshShader = VK_TRUE;
             chain.v13.pNext = &meshFeatures;

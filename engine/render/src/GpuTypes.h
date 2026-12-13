@@ -178,6 +178,7 @@ static_assert(sizeof(CullStats) == 64);
 inline constexpr u32 kDrawOcclusion = 1;
 inline constexpr u32 kDrawStats = 2;
 inline constexpr u32 kDrawMeshletCulling = 4;
+inline constexpr u32 kDrawVisibility = 8;
 inline constexpr u32 kNoCascade = 0xffffffffu;
 
 struct DrawPush {
@@ -186,12 +187,37 @@ struct DrawPush {
     u64 items;
     u64 views;
     u64 stats;
+    u64 clusters;
     u32 view;
     u32 cascade;
     u32 flags;
     u32 pad;
 };
-static_assert(sizeof(DrawPush) == 56);
+static_assert(sizeof(DrawPush) == 64);
+
+// --- Visibility buffer ---------------------------------------------------------------------------
+
+struct VisibleCluster {
+    u32 drawIndex;
+    u32 meshletIndex;
+};
+
+inline constexpr u32 kClusterListHeader = 16; // bytes before the entries: count, capacity, 2 unused
+inline constexpr u32 kVisTriangleBits = 7;
+// Slots that fit beside the triangle bits; pixel value 0 means "empty", hence the - 1.
+inline constexpr u32 kMaxVisibleClusters = (1u << (32 - kVisTriangleBits)) - 1;
+
+struct ResolvePush {
+    u64 frame;
+    u64 draws;
+    u64 clusters;
+    u32 visibility;
+    u32 hdr;
+    u32 velocity;
+    u32 pad;
+    uvec2 size;
+};
+static_assert(sizeof(ResolvePush) == 48);
 
 inline constexpr u32 kCullModeAll = 0;
 inline constexpr u32 kCullModeEarly = 1;
@@ -203,6 +229,7 @@ inline constexpr u32 kCullStats = 4;
 inline constexpr u32 kCullWriteVisibility = 8;
 inline constexpr u32 kCullOcclusion = 16;
 inline constexpr u32 kCullClearStats = 32;
+inline constexpr u32 kCullClearClusters = 64;
 
 struct CullPush {
     u64 draws;
@@ -211,14 +238,17 @@ struct CullPush {
     u64 args;
     u64 items;
     u64 stats;
+    u64 clusters;
     u32 drawCount; // csClearLists: number of lists
     u32 firstView;
     u32 mode;
     u32 flags;
     u32 capacity;
     u32 bins;
+    u32 clusterCapacity;
+    u32 pad;
 };
-static_assert(sizeof(CullPush) == 72);
+static_assert(sizeof(CullPush) == 88);
 
 struct HizPush {
     u32 source;

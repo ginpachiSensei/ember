@@ -198,20 +198,79 @@ struct CullStats {
 static const uint DRAW_OCCLUSION = 1;      // task shader: test meshlets against the Hi-Z pyramid
 static const uint DRAW_STATS = 2;          // count meshlets/triangles into CullStats
 static const uint DRAW_MESHLET_CULLING = 4; // task shader: cull meshlets at all
+static const uint DRAW_VISIBILITY = 8;     // task shader: append the meshlets it keeps to the visible cluster list
 static const uint NO_CASCADE = 0xffffffff;
 
-// Push constants for mesh draws (depth, shadow and main passes).
+// Push constants for mesh draws (depth, shadow, main and visibility passes).
 struct DrawPush {
     FrameData* frame;
     Draw* draws;
     TaskItem* items; // mesh shaders: this list's task items
     CullView* views;
     CullStats* stats;
+    uint* clusters;  // visibility pass: the visible cluster list
     uint view;    // which CullView the task shader culls meshlets against
     uint cascade; // shadow cascade; NO_CASCADE = camera
     uint flags;   // DRAW_*
     uint pad;
 };
+
+// ---------------------------------------------------------------------------------------------
+// Visibility buffer
+// ---------------------------------------------------------------------------------------------
+
+// The visible cluster list: every meshlet the camera's visibility passes drew this frame, appended
+// by the task shaders. A buffer of CLUSTER_LIST_HEADER uints (count, capacity, 2 unused), then the
+// entries. Pixels of the visibility buffer point into it.
+struct VisibleCluster {
+    uint drawIndex;
+    uint meshletIndex; // relative to the draw's first meshlet
+};
+
+static const uint CLUSTER_LIST_HEADER = 4;
+
+VisibleCluster* clusterEntries(uint* list)
+{
+    return (VisibleCluster*)(list + CLUSTER_LIST_HEADER);
+}
+
+// A visibility buffer pixel: 0 = nothing drawn, otherwise (slot + 1) << 7 | triangle, where slot is
+// the meshlet's place in the visible cluster list and triangle its triangle (meshlets have at most
+// 124, so 7 bits). 25 bits are left for the slot: up to 33 million clusters a frame.
+static const uint VIS_TRIANGLE_BITS = 7;
+
+uint packVisibility(uint slot, uint triangle)
+{
+    return ((slot + 1) << VIS_TRIANGLE_BITS) | triangle;
+}
+
+uint visibilitySlot(uint vis)
+{
+    return (vis >> VIS_TRIANGLE_BITS) - 1;
+}
+
+uint visibilityTriangle(uint vis)
+{
+    return vis & ((1u << VIS_TRIANGLE_BITS) - 1);
+}
+
+// A meshlet triangle's three meshlet-local vertex indices, one byte each.
+uint3 meshletTriangle(Draw draw, Meshlet m, uint triangle)
+{
+    uint3 result;
+    [unroll]
+    for (uint k = 0; k < 3; ++k) {
+        uint byteIndex = m.triangleOffset + triangle * 3 + k;
+        result[k] = (draw.meshletTriangles[byteIndex >> 2] >> ((byteIndex & 3) * 8)) & 0xff;
+    }
+    return result;
+}
+
+// The vertex behind one of a meshlet's local vertex indices.
+Vertex meshletVertex(Draw draw, Meshlet m, uint localIndex)
+{
+    return draw.vertices[draw.meshletVertices[m.vertexOffset + localIndex]];
+}
 
 // Bounding sphere vs. the view's planes.
 bool sphereInFrustum(CullView v, float4 sphere)

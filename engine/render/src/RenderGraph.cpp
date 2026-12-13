@@ -101,6 +101,7 @@ const char* formatName(Format format)
     case Format::RG16Float: return "RG16F";
     case Format::RGBA16Float: return "RGBA16F";
     case Format::R32Float: return "R32F";
+    case Format::R32Uint: return "R32U";
     case Format::RG32Float: return "RG32F";
     case Format::RGBA32Float: return "RGBA32F";
     case Format::R11G11B10Float: return "R11G11B10F";

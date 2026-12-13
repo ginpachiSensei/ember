@@ -43,6 +43,7 @@ struct Options {
     bool frustumCulling = true;
     bool occlusionCulling = true;
     bool meshletCulling = true;
+    bool visibilityBuffer = true;
     bool asyncCompute = true;
     bool vsync = true;
     u32 stressGrid = 0;    // > 0: build the stress scene (n x n city blocks) instead of the default one

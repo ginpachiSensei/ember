@@ -44,7 +44,7 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 - [x] Measured at scale: stress city (`--stress`), per-pass GPU timers, meshlet unit tests
 
 ## Phase 6: Virtualized geometry (Nanite core)
-- [ ] Visibility buffer + material resolve
+- [x] Visibility buffer + material resolve (mesh shader path; forward stays as the fallback)
 - [ ] Cluster LOD DAG (simplify + METIS grouping)
 - [ ] Compute software rasterizer for tiny triangles
 - [ ] Cluster page streaming

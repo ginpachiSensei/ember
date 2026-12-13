@@ -54,6 +54,7 @@ constexpr Format kShadowFormat = Format::D32Float;
 constexpr Format kVelocityFormat = Format::RG16Float;
 constexpr Format kViewDepthFormat = Format::R32Float;
 constexpr Format kAoFormat = Format::R16Float;
+constexpr Format kVisibilityFormat = Format::R32Uint; // see packVisibility in shaders/core/Common.slang
 constexpr u32 kEnvironmentSize = 512;
 constexpr u32 kIrradianceSize = 32;
 constexpr u32 kPrefilterSize = 256;
@@ -114,6 +115,7 @@ void destroyModelResources(Device& device, GpuModel& model)
 struct DrawListInfo {
     u32 count = 0;
     u32 taskItems = 0; // task workgroups if every draw were visible: sum of ceil(meshlets / 32)
+    u64 meshlets = 0;  // meshlets if every draw were visible
 };
 
 // Pipelines per draw bin (gpu::kBin*), for one way of drawing (vertex or mesh shaders).
@@ -121,6 +123,7 @@ struct DrawPipelines {
     std::array<PipelineHandle, gpu::kCameraBins> depth; // camera depth prepass
     std::array<PipelineHandle, gpu::kCameraBins> main;
     std::array<PipelineHandle, gpu::kShadowBins> shadow;
+    std::array<PipelineHandle, gpu::kCameraBins> visibility; // mesh shaders only: the visibility pass
 };
 
 struct Pipelines {
@@ -145,6 +148,7 @@ struct Pipelines {
     PipelineHandle bloomDown;
     PipelineHandle bloomUp;
     PipelineHandle exposure;
+    PipelineHandle resolve; // material resolve (visibility buffer)
 
     // Every pipeline that must exist; the mesh shader ones are listed separately (they're optional).
     auto required()
@@ -154,12 +158,13 @@ struct Pipelines {
                           &hiz,             &sky,             &tonemap,          &iblProceduralSky, &iblEquirect,
                           &iblIrradiance,   &iblPrefilter,    &iblBrdfLut,       &iblDownsample,    &cullLights,
                           &viewDepth,       &ssao,            &ssaoBlur,         &taa,              &bloomDown,
-                          &bloomUp,         &exposure};
+                          &bloomUp,         &exposure,        &resolve};
     }
     auto meshShading()
     {
-        return std::array{&mesh.depth[0], &mesh.depth[1], &mesh.depth[2],  &mesh.main[0],
-                          &mesh.main[1],  &mesh.main[2],  &mesh.shadow[0], &mesh.shadow[1]};
+        return std::array{&mesh.depth[0],      &mesh.depth[1],      &mesh.depth[2],     &mesh.main[0],
+                          &mesh.main[1],       &mesh.main[2],       &mesh.shadow[0],    &mesh.shadow[1],
+                          &mesh.visibility[0], &mesh.visibility[1], &mesh.visibility[2]};
     }
 };
 
@@ -481,8 +486,9 @@ bool Renderer::Impl::createPipelines()
     const std::vector<u32>& exposureShader = shaders.get("exposure");
     const std::vector<u32>& cull = shaders.get("cull");
     const std::vector<u32>& hiz = shaders.get("hiz");
+    const std::vector<u32>& resolve = shaders.get("material_resolve");
     for (const std::vector<u32>* code :
-         {&mesh, &sky, &tonemap, &ibl, &lighting, &ssao, &taa, &bloom, &exposureShader, &cull, &hiz}) {
+         {&mesh, &sky, &tonemap, &ibl, &lighting, &ssao, &taa, &bloom, &exposureShader, &cull, &hiz, &resolve}) {
         if (code->empty()) {
             return false;
         }
@@ -493,7 +499,8 @@ bool Renderer::Impl::createPipelines()
     const std::vector<u32>& meshletTask = meshShading ? shaders.get("meshlet_task") : noCode;
     const std::vector<u32>& meshletMain = meshShading ? shaders.get("meshlet") : noCode;
     const std::vector<u32>& meshletDepth = meshShading ? shaders.get("meshlet_depth") : noCode;
-    if (meshShading && (meshletTask.empty() || meshletMain.empty() || meshletDepth.empty())) {
+    const std::vector<u32>& meshletVis = meshShading ? shaders.get("meshlet_vis") : noCode;
+    if (meshShading && (meshletTask.empty() || meshletMain.empty() || meshletDepth.empty() || meshletVis.empty())) {
         return false;
     }
 
@@ -570,6 +577,28 @@ bool Renderer::Impl::createPipelines()
             named(desc, "Shadow (alpha mask)");
             out.shadow[1] = device.createGraphicsPipeline(desc);
         }
+        if (meshShaders) {
+            // Visibility pass: depth + the triangle id. Replaces the depth prepass and the main pass.
+            GraphicsPipelineDesc desc;
+            desc.task = {meshletTask, "tsMain"};
+            desc.mesh = {meshletVis, "msVisibility"};
+            desc.fragment = {meshletVis, "psVisibility"};
+            desc.colorFormats[0] = kVisibilityFormat;
+            desc.colorCount = 1;
+            desc.depthFormat = kDepthFormat;
+            desc.depthTest = true;
+            desc.depthWrite = true;
+            desc.depthCompare = CompareOp::Greater; // reverse-Z
+            desc.cull = CullMode::Back;
+            named(desc, "Visibility");
+            out.visibility[gpu::kBinOpaque] = device.createGraphicsPipeline(desc);
+            desc.cull = CullMode::None;
+            named(desc, "Visibility (double-sided)");
+            out.visibility[gpu::kBinDoubleSided] = device.createGraphicsPipeline(desc);
+            desc.fragment = {meshletVis, "psVisibilityMasked"};
+            named(desc, "Visibility (alpha mask)");
+            out.visibility[gpu::kBinMasked] = device.createGraphicsPipeline(desc);
+        }
     };
     buildDrawPipelines(p.vertex, false, "");
     if (meshShading) {
@@ -617,6 +646,7 @@ bool Renderer::Impl::createPipelines()
     p.bloomDown = device.createComputePipeline({{bloom, "csDownsample"}, "Bloom downsample"});
     p.bloomUp = device.createComputePipeline({{bloom, "csUpsample"}, "Bloom upsample"});
     p.exposure = device.createComputePipeline({{exposureShader, "csExposure"}, "Auto exposure"});
+    p.resolve = device.createComputePipeline({{resolve, "csResolve"}, "Material resolve"});
 
     const auto required = p.required();
     const auto meshPipelines = p.meshShading();
@@ -835,6 +865,7 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                 d.maxScale = maxScale;
                 d.pad = 0;
                 info.taskItems += (prim.meshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
+                info.meshlets += prim.meshletCount;
             }
         }
     }
@@ -1179,6 +1210,21 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     const RGQueue asyncQueue = settings.asyncCompute ? RGQueue::AsyncCompute : RGQueue::Graphics;
     r.stats.draws = drawCount;
     r.stats.meshShaders = meshShaders;
+    // The visibility buffer: the camera's geometry is drawn once into depth + triangle ids, and a
+    // compute pass shades every pixel from those. Needs mesh shaders (the task shaders build the
+    // visible cluster list the ids point into).
+    const bool visibilityBuffer = meshShaders && settings.visibilityBuffer;
+    r.stats.visibilityBuffer = visibilityBuffer;
+    // Room for every meshlet of every draw: each is drawn at most once (early or late pass).
+    u32 clusterCapacity = 0;
+    if (visibilityBuffer) {
+        if (drawInfo.meshlets > gpu::kMaxVisibleClusters) {
+            EMBER_LOG_WARN("{} meshlets exceed the visibility buffer's {} cluster ids; some may not draw",
+                           drawInfo.meshlets, gpu::kMaxVisibleClusters);
+        }
+        clusterCapacity = static_cast<u32>(std::clamp<u64>(drawInfo.meshlets, 1, gpu::kMaxVisibleClusters));
+        r.stats.clusterCapacity = clusterCapacity;
+    }
     // Items per draw list: enough for every draw (or every task group) to land in the same list.
     u32 listCapacity = std::max(1u, meshShaders ? drawInfo.taskItems : drawCount);
     if (meshShaders && listCapacity > kMaxTaskGroups) {
@@ -1332,11 +1378,13 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       ctx.cmd.dispatch((kClusterCount + 63) / 64);
                   });
 
-    // --- GPU culling and the depth prepass --------------------------------------------------------
+    // --- GPU culling and the depth prepass (or the visibility pass) -------------------------------
     // With occlusion culling (two passes, see cull.slang):
     //   Cull (early) -> Depth (early) -> Hi-Z pyramid -> Cull (late) -> Depth (late)
     // Without: Cull -> Depth. Each cull pass writes one draw list per bin; the draw passes consume
     // them with indirect draws (vertex shaders) or indirect task dispatches (mesh shaders).
+    // With the visibility buffer the depth passes become visibility passes: the same culling and
+    // the same depth, plus a triangle id per pixel. Nothing else rasterizes the camera view.
     const RGBuffer visibility = graph.importBuffer("Draw visibility", r.visibilityBuffer(drawCount));
     const RGBuffer cullStats = graph.createBuffer("Cull stats", sizeof(gpu::CullStats));
     auto createLists = [&](const char* argsName, const char* itemsName, u32 count) {
@@ -1348,6 +1396,14 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     const DrawLists shadowLists =
         createLists("Shadow draw args", "Shadow draw items", cascadeCount * gpu::kShadowBins);
     const RGTexture depth = graph.createTexture("Depth", {.width = width, .height = height, .format = kDepthFormat});
+    const RGTexture visBuffer =
+        visibilityBuffer
+            ? graph.createTexture("Visibility buffer", {.width = width, .height = height, .format = kVisibilityFormat})
+            : RGTexture{};
+    const RGBuffer clusterList =
+        visibilityBuffer ? graph.createBuffer("Visible clusters", gpu::kClusterListHeader +
+                                                                      u64(clusterCapacity) * sizeof(gpu::VisibleCluster))
+                         : RGBuffer{};
     const RGTexture hiz =
         occlusion ? graph.createTexture("Hi-Z pyramid",
                                         {.width = hizWidth, .height = hizHeight, .mipLevels = hizMips, .format = Format::R32Float})
@@ -1360,6 +1416,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         RGBuffer stats;
         RGTexture hiz;       // read by the occlusion test
         u32 views;
+        RGBuffer clusters;   // the visible cluster list, emptied here (first pass of the frame)
     };
     // Resets the lists' headers, then tests every draw (x) against every view (y).
     auto addCullPass = [&](const char* name, RGQueue queue, const CullPass& pass) {
@@ -1380,6 +1437,9 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           if (pass.hiz.isValid()) {
                               b.read(pass.hiz);
                           }
+                          if (pass.clusters.isValid()) {
+                              b.write(pass.clusters);
+                          }
                       },
                       [rp, pass](RGContext& ctx) {
                           gpu::CullPush push = pass.push;
@@ -1387,6 +1447,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           push.items = ctx.address(pass.lists.items);
                           push.visibility = pass.visibility.isValid() ? ctx.address(pass.visibility) : 0;
                           push.stats = pass.stats.isValid() ? ctx.address(pass.stats) : 0;
+                          push.clusters = pass.clusters.isValid() ? ctx.address(pass.clusters) : 0;
                           gpu::CullPush clear = push;
                           clear.drawCount = pass.lists.count; // csClearLists: one thread per list
                           ctx.cmd.bindPipeline(rp->pipelines.cullClear);
@@ -1407,6 +1468,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     cullBase.views = viewsAddress;
     cullBase.drawCount = drawCount;
     cullBase.capacity = listCapacity;
+    cullBase.clusterCapacity = clusterCapacity;
     cullBase.flags = (meshShaders ? gpu::kCullMeshTasks : 0u) | (settings.frustumCulling ? gpu::kCullFrustum : 0u);
 
     gpu::DrawPush drawBase{};
@@ -1418,7 +1480,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     const u32 meshletFlags = settings.meshletCulling ? gpu::kDrawMeshletCulling : 0u;
     const ResourceState itemState = meshShaders ? ResourceState::ShaderRead : ResourceState::IndirectArgument;
 
-    // Camera depth from one set of lists. Task shaders count meshlets/triangles into the stats here.
+    // Camera depth from one set of lists, or depth + triangle ids (visibility buffer).
+    // Task shaders count meshlets/triangles into the stats here.
     auto addDepthPass = [&](const char* name, const DrawLists& lists, LoadOp load, u32 flags, RGTexture hizRead) {
         graph.addPass(name, RGQueue::Graphics,
                       [&](RGBuilder& b) {
@@ -1430,28 +1493,39 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           if (hizRead.isValid()) {
                               b.read(hizRead);
                           }
+                          if (visibilityBuffer) {
+                              b.write(clusterList); // the task shaders append to it
+                              b.colorAttachment(visBuffer, load, vec4(0.0f)); // 0 = no geometry
+                          }
                           b.depthAttachment(depth, load, 0.0f);
                       },
-                      [rp, lists, meshShaders, listCapacity, drawBase, flags, cullStats](RGContext& ctx) {
+                      [rp, lists, meshShaders, visibilityBuffer, listCapacity, drawBase, flags, cullStats,
+                       clusterList](RGContext& ctx) {
                           gpu::DrawPush push = drawBase;
-                          push.flags = flags | (meshShaders ? gpu::kDrawStats : 0u);
+                          push.flags = flags | (meshShaders ? gpu::kDrawStats : 0u) |
+                                       (visibilityBuffer ? gpu::kDrawVisibility : 0u);
                           push.stats = meshShaders ? ctx.address(cullStats) : 0;
+                          push.clusters = visibilityBuffer ? ctx.address(clusterList) : 0;
                           const DrawPipelines& pipelines = meshShaders ? rp->pipelines.mesh : rp->pipelines.vertex;
                           for (u32 bin = 0; bin < gpu::kCameraBins; ++bin) {
-                              drawList(ctx, lists, bin, listCapacity, meshShaders, pipelines.depth[bin], push);
+                              drawList(ctx, lists, bin, listCapacity, meshShaders,
+                                       visibilityBuffer ? pipelines.visibility[bin] : pipelines.depth[bin], push);
                           }
                           rp->stats.indirectCalls += gpu::kCameraBins;
                       });
     };
 
     {
-        CullPass early{cullBase, earlyLists, visibility, cullStats, {}, 1};
+        CullPass early{cullBase, earlyLists, visibility, cullStats, {}, 1, clusterList};
         early.push.mode = occlusion ? gpu::kCullModeEarly : gpu::kCullModeAll;
-        early.push.flags |= gpu::kCullStats | gpu::kCullClearStats | (occlusion ? 0u : gpu::kCullWriteVisibility);
+        early.push.flags |= gpu::kCullStats | gpu::kCullClearStats | (occlusion ? 0u : gpu::kCullWriteVisibility) |
+                            (visibilityBuffer ? gpu::kCullClearClusters : 0u);
         early.push.bins = gpu::kCameraBins;
         addCullPass(occlusion ? "Cull (early)" : "Cull", RGQueue::Graphics, early);
     }
-    addDepthPass(occlusion ? "Depth prepass (early)" : "Depth prepass", earlyLists, LoadOp::Clear, meshletFlags, {});
+    const char* earlyName = visibilityBuffer ? (occlusion ? "Visibility (early)" : "Visibility")
+                                             : (occlusion ? "Depth prepass (early)" : "Depth prepass");
+    addDepthPass(earlyName, earlyLists, LoadOp::Clear, meshletFlags, {});
 
     if (occlusion) {
         // Hi-Z pyramid: mip 0 from the depth buffer, then each mip from the previous one.
@@ -1485,7 +1559,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         late.push.flags |= gpu::kCullStats | gpu::kCullOcclusion;
         late.push.bins = gpu::kCameraBins;
         addCullPass("Cull (late)", RGQueue::Graphics, late);
-        addDepthPass("Depth prepass (late)", lateLists, LoadOp::Load, meshletFlags | gpu::kDrawOcclusion, hiz);
+        addDepthPass(visibilityBuffer ? "Visibility (late)" : "Depth prepass (late)", lateLists, LoadOp::Load,
+                     meshletFlags | gpu::kDrawOcclusion, hiz);
     }
 
     // Shadow casters (async compute, overlapping the depth prepass): frustum culling per cascade.
@@ -1588,53 +1663,89 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       }
                   });
 
-    // Main pass: shading (sun + cascaded shadows, clustered lights, IBL + SSAO), motion vectors, sky.
+    // Shading (sun + cascaded shadows, clustered lights, IBL + SSAO), motion vectors and the sky:
+    // a compute pass over the visibility buffer, or a forward main pass that draws everything again.
     RGTexture hdr;
     RGTexture velocity;
-    graph.addPass("Main pass", RGQueue::Graphics,
-                  [&](RGBuilder& b) {
-                      hdr = b.createTexture("HDR color", {.width = width, .height = height, .format = kHdrFormat});
-                      velocity = b.createTexture("Motion vectors", {.width = width, .height = height, .format = kVelocityFormat});
-                      b.read(shadowAtlas);
-                      if (ao.isValid()) {
-                          b.read(ao);
-                      }
-                      b.read(clusters);
-                      b.read(lightBuffer);
-                      b.read(irradiance);
-                      b.read(prefiltered);
-                      b.read(brdfLut);
-                      b.read(environment);
-                      // The same lists as the depth prepass (the task shaders repeat the same meshlet
-                      // tests on the same data, so exactly the same triangles are drawn).
-                      b.read(earlyLists.args, ResourceState::IndirectArgument);
-                      b.read(earlyLists.items, itemState);
-                      if (occlusion) {
-                          b.read(lateLists.args, ResourceState::IndirectArgument);
-                          b.read(lateLists.items, itemState);
-                          b.read(hiz);
-                      }
-                      b.colorAttachment(hdr, LoadOp::Clear, vec4(0.0f, 0.0f, 0.0f, 1.0f));
-                      b.colorAttachment(velocity, LoadOp::Clear, vec4(0.0f));
-                      b.depthAttachment(depth, LoadOp::Load); // from the prepass
-                  },
-                  [rp, earlyLists, lateLists, occlusion, meshShaders, listCapacity, drawBase, meshletFlags,
-                   frameAddress](RGContext& ctx) {
-                      const DrawPipelines& pipelines = meshShaders ? rp->pipelines.mesh : rp->pipelines.vertex;
-                      gpu::DrawPush push = drawBase;
-                      for (u32 bin = 0; bin < gpu::kCameraBins; ++bin) {
-                          push.flags = meshletFlags;
-                          drawList(ctx, earlyLists, bin, listCapacity, meshShaders, pipelines.main[bin], push);
-                          if (occlusion) {
-                              push.flags = meshletFlags | gpu::kDrawOcclusion;
-                              drawList(ctx, lateLists, bin, listCapacity, meshShaders, pipelines.main[bin], push);
+    if (visibilityBuffer) {
+        hdr = graph.createTexture("HDR color", {.width = width, .height = height, .format = kHdrFormat});
+        velocity = graph.createTexture("Motion vectors", {.width = width, .height = height, .format = kVelocityFormat});
+        graph.addPass("Material resolve", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(visBuffer);
+                          b.read(clusterList);
+                          b.read(shadowAtlas);
+                          if (ao.isValid()) {
+                              b.read(ao);
                           }
-                      }
-                      rp->stats.indirectCalls += gpu::kCameraBins * (occlusion ? 2 : 1);
-                      ctx.cmd.bindPipeline(rp->pipelines.sky);
-                      ctx.cmd.pushConstants(gpu::SkyPush{frameAddress});
-                      ctx.cmd.draw(3);
-                  });
+                          b.read(clusters);
+                          b.read(lightBuffer);
+                          b.read(irradiance);
+                          b.read(prefiltered);
+                          b.read(brdfLut);
+                          b.read(environment);
+                          b.write(hdr);
+                          b.write(velocity);
+                      },
+                      [rp, visBuffer, clusterList, hdr, velocity, frameAddress, drawsAddress, size](RGContext& ctx) {
+                          gpu::ResolvePush push{};
+                          push.frame = frameAddress;
+                          push.draws = drawsAddress;
+                          push.clusters = ctx.address(clusterList);
+                          push.visibility = ctx.sampledIndex(visBuffer);
+                          push.hdr = ctx.storageIndex(hdr);
+                          push.velocity = ctx.storageIndex(velocity);
+                          push.size = size;
+                          ctx.cmd.bindPipeline(rp->pipelines.resolve);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(size.x), groups(size.y));
+                      });
+    } else {
+        graph.addPass("Main pass", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          hdr = b.createTexture("HDR color", {.width = width, .height = height, .format = kHdrFormat});
+                          velocity = b.createTexture("Motion vectors", {.width = width, .height = height, .format = kVelocityFormat});
+                          b.read(shadowAtlas);
+                          if (ao.isValid()) {
+                              b.read(ao);
+                          }
+                          b.read(clusters);
+                          b.read(lightBuffer);
+                          b.read(irradiance);
+                          b.read(prefiltered);
+                          b.read(brdfLut);
+                          b.read(environment);
+                          // The same lists as the depth prepass (the task shaders repeat the same meshlet
+                          // tests on the same data, so exactly the same triangles are drawn).
+                          b.read(earlyLists.args, ResourceState::IndirectArgument);
+                          b.read(earlyLists.items, itemState);
+                          if (occlusion) {
+                              b.read(lateLists.args, ResourceState::IndirectArgument);
+                              b.read(lateLists.items, itemState);
+                              b.read(hiz);
+                          }
+                          b.colorAttachment(hdr, LoadOp::Clear, vec4(0.0f, 0.0f, 0.0f, 1.0f));
+                          b.colorAttachment(velocity, LoadOp::Clear, vec4(0.0f));
+                          b.depthAttachment(depth, LoadOp::Load); // from the prepass
+                      },
+                      [rp, earlyLists, lateLists, occlusion, meshShaders, listCapacity, drawBase, meshletFlags,
+                       frameAddress](RGContext& ctx) {
+                          const DrawPipelines& pipelines = meshShaders ? rp->pipelines.mesh : rp->pipelines.vertex;
+                          gpu::DrawPush push = drawBase;
+                          for (u32 bin = 0; bin < gpu::kCameraBins; ++bin) {
+                              push.flags = meshletFlags;
+                              drawList(ctx, earlyLists, bin, listCapacity, meshShaders, pipelines.main[bin], push);
+                              if (occlusion) {
+                                  push.flags = meshletFlags | gpu::kDrawOcclusion;
+                                  drawList(ctx, lateLists, bin, listCapacity, meshShaders, pipelines.main[bin], push);
+                              }
+                          }
+                          rp->stats.indirectCalls += gpu::kCameraBins * (occlusion ? 2 : 1);
+                          ctx.cmd.bindPipeline(rp->pipelines.sky);
+                          ctx.cmd.pushConstants(gpu::SkyPush{frameAddress});
+                          ctx.cmd.draw(3);
+                      });
+    }
 
     // TAA: blend this frame into the history.
     RGTexture color = hdr;

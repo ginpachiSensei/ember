@@ -3,13 +3,15 @@
 // A culling pass (cull.slang) has already turned each visible Draw into task items of up to 32
 // meshlets each. One task workgroup = one item: each of its 32 threads tests one meshlet
 // (frustum, normal cone, Hi-Z occlusion) and the survivors go to the mesh shaders (meshlet.slang,
-// meshlet_depth.slang), one mesh workgroup per meshlet. One entry point per file: see
-// core/Meshlet.slang.
+// meshlet_depth.slang, meshlet_vis.slang), one mesh workgroup per meshlet. For the visibility pass
+// the survivors are also appended to the visible cluster list, which the visibility buffer's
+// pixels point into. One entry point per file: see core/Meshlet.slang.
 
 #include "core/Meshlet.slang"
 
 groupshared Payload sPayload;
 groupshared uint sCount;
+groupshared uint sBase;
 groupshared uint sFrustumCulled;
 groupshared uint sBackfacing;
 groupshared uint sOccluded;
@@ -66,12 +68,32 @@ void tsMain(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (lane == 0 && (pc.flags & DRAW_STATS) != 0) {
-        InterlockedAdd(pc.stats->meshletsDrawn, sCount);
-        InterlockedAdd(pc.stats->meshletsFrustumCulled, sFrustumCulled);
-        InterlockedAdd(pc.stats->meshletsBackfacing, sBackfacing);
-        InterlockedAdd(pc.stats->meshletsOccluded, sOccluded);
-        InterlockedAdd(pc.stats->triangles, sTriangles);
+    bool appendClusters = (pc.flags & DRAW_VISIBILITY) != 0;
+    if (lane == 0) {
+        if ((pc.flags & DRAW_STATS) != 0) {
+            InterlockedAdd(pc.stats->meshletsDrawn, sCount);
+            InterlockedAdd(pc.stats->meshletsFrustumCulled, sFrustumCulled);
+            InterlockedAdd(pc.stats->meshletsBackfacing, sBackfacing);
+            InterlockedAdd(pc.stats->meshletsOccluded, sOccluded);
+            InterlockedAdd(pc.stats->triangles, sTriangles);
+        }
+        sBase = 0;
+        if (appendClusters) {
+            // One atomic per workgroup reserves a slot for each surviving meshlet. The capacity is
+            // sized for every meshlet in the scene, so this only drops meshlets past the 25-bit limit.
+            uint capacity = pc.clusters[1];
+            InterlockedAdd(pc.clusters[0], sCount, sBase);
+            sCount = min(sCount, capacity - min(sBase, capacity));
+        }
+        sPayload.clusterBase = sBase;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (appendClusters && lane < sCount) {
+        VisibleCluster cluster;
+        cluster.drawIndex = item.drawIndex;
+        cluster.meshletIndex = sPayload.meshlets[lane];
+        clusterEntries(pc.clusters)[sBase + lane] = cluster;
     }
     DispatchMesh(sCount, 1, 1, sPayload);
 }

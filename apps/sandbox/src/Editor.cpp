@@ -401,7 +401,10 @@ void drawRenderPanel(App& app)
         ImGui::Checkbox("Occlusion (Hi-Z)", &settings.occlusionCulling);
         ImGui::BeginDisabled(!stats.meshShaders);
         ImGui::Checkbox("Per-meshlet culling", &settings.meshletCulling);
+        ImGui::Checkbox("Visibility buffer", &settings.visibilityBuffer);
         ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled(stats.visibilityBuffer ? "(ids + resolve)" : "(forward)");
 
         ImGui::Text("Draws: %u", stats.draws);
         ImGui::TextDisabled("  drawn %u early + %u late", stats.drawsEarly, stats.drawsLate);
@@ -412,7 +415,11 @@ void drawRenderPanel(App& app)
             ImGui::TextDisabled("  %u back-facing (normal cone)", stats.meshletsBackfacing);
         }
         ImGui::Text("Triangles: %.1fk", static_cast<f32>(stats.triangles) / 1000.0f);
-        ImGui::TextDisabled("Counts: the camera's depth prepass.");
+        if (stats.visibilityBuffer) {
+            ImGui::TextDisabled("Cluster list: room for %u", stats.clusterCapacity);
+        }
+        ImGui::TextDisabled(stats.visibilityBuffer ? "Counts: the camera's visibility passes."
+                                                   : "Counts: the camera's depth prepass.");
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_CAMERA "  Image", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -429,7 +436,7 @@ void drawRenderPanel(App& app)
         }
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
-                               "Ambient occlusion", "Lights per cluster", "Meshlets"};
+                               "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);

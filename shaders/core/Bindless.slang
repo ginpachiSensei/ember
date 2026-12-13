@@ -6,6 +6,7 @@
 
 [[vk::binding(0, 0)]] Texture2D<float4> gTextures[];
 [[vk::binding(0, 0)]] Texture2D<float> gTexturesFloat[]; // depth textures, for SampleCmp
+[[vk::binding(0, 0)]] Texture2D<uint> gTexturesUint[];   // integer textures (the visibility buffer), for Load
 [[vk::binding(0, 0)]] TextureCube<float4> gCubes[];
 
 [[vk::binding(1, 0)]] SamplerState gSamplers[];
@@ -23,6 +24,13 @@ float4 sampleTexture(uint texture, uint sampler, float2 uv)
 float4 sampleTextureLevel(uint texture, uint sampler, float2 uv, float lod)
 {
     return gTextures[NonUniformResourceIndex(texture)].SampleLevel(gSamplers[NonUniformResourceIndex(sampler)], uv, lod);
+}
+
+// With explicit screen-space derivatives of uv (one pixel right, one pixel down): what picks the
+// mip level and the anisotropy. Compute shaders have no implicit derivatives, so they pass their own.
+float4 sampleTextureGrad(uint texture, uint sampler, float2 uv, float2 dx, float2 dy)
+{
+    return gTextures[NonUniformResourceIndex(texture)].SampleGrad(gSamplers[NonUniformResourceIndex(sampler)], uv, dx, dy);
 }
 
 float4 sampleCube(uint texture, uint sampler, float3 dir, float lod)

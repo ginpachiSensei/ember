@@ -25,6 +25,7 @@ VkFormat toVk(Format format)
     case Format::RG16Float: return VK_FORMAT_R16G16_SFLOAT;
     case Format::RGBA16Float: return VK_FORMAT_R16G16B16A16_SFLOAT;
     case Format::R32Float: return VK_FORMAT_R32_SFLOAT;
+    case Format::R32Uint: return VK_FORMAT_R32_UINT;
     case Format::RG32Float: return VK_FORMAT_R32G32_SFLOAT;
     case Format::RGBA32Float: return VK_FORMAT_R32G32B32A32_SFLOAT;
     case Format::R11G11B10Float: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
@@ -50,6 +51,7 @@ u32 bytesPerPixel(Format format)
     case Format::BGRA8Srgb:
     case Format::RG16Float:
     case Format::R32Float:
+    case Format::R32Uint:
     case Format::R11G11B10Float:
     case Format::D32Float: return 4;
     case Format::RGBA16Float:
