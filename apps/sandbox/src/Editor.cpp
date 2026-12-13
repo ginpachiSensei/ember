@@ -22,7 +22,7 @@ constexpr const char* kEntityPayload = "EMBER_ENTITY";
 
 void drawEntityNode(App& app, scene::Entity entity)
 {
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = app.world.scene();
     bool hasChildren = false;
     scene.forEachChild(entity, [&](scene::Entity) { hasChildren = true; });
 
@@ -69,7 +69,7 @@ void drawScenePanel(App& app)
     ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - 436, 16), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(420, 300), ImGuiCond_FirstUseEver);
     ImGui::Begin(ICON_FA_SITEMAP "  Scene");
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = app.world.scene();
 
     if (ImGui::Button(ICON_FA_PLUS)) {
         app.selected = scene.create("Entity", app.selected);
@@ -126,7 +126,7 @@ void drawInspector(App& app)
     ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - 436, 330), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(420, 420), ImGuiCond_FirstUseEver);
     ImGui::Begin(ICON_FA_SLIDERS "  Inspector");
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = app.world.scene();
     const scene::Entity e = app.selected;
     if (!scene.valid(e)) {
         ImGui::TextDisabled("Select an entity in the Scene panel.");
@@ -460,9 +460,10 @@ void drawRenderPanel(App& app)
     if (ImGui::CollapsingHeader(ICON_FA_SUN "  Environment", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::SliderFloat("IBL intensity", &settings.iblIntensity, 0.0f, 3.0f);
         ImGui::SliderFloat("Sky intensity", &settings.skyIntensity, 0.0f, 3.0f);
-        ImGui::BeginDisabled(!app.environmentAsset.isValid());
-        if (ImGui::Checkbox("HDR sky (hdri/sky.hdr)", &app.useHdr)) {
-            app.environmentApplied = false;
+        ImGui::BeginDisabled(!app.hdrSky.isValid());
+        bool useHdr = app.world.environment().isValid();
+        if (ImGui::Checkbox("HDR sky (hdri/sky.hdr)", &useHdr)) {
+            app.world.setEnvironment(useHdr ? app.hdrSky : Guid{});
         }
         ImGui::EndDisabled();
         ImGui::TextDisabled("The sun is the \"Sun\" entity: rotate it in the Inspector.");

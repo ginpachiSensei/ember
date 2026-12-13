@@ -205,54 +205,6 @@ void spinSystem(scene::Scene& scene, f32 dt)
     }
 }
 
-// Makes sure every model the scene references is loaded and uploaded, and drops the ones no longer used.
-void syncModels(App& app)
-{
-    EMBER_PROFILE_FUNCTION();
-    for (auto& [guid, loaded] : app.models) {
-        loaded.usedThisFrame = isBuiltInModel(guid); // built-ins stay uploaded
-    }
-    for (auto [entity, mesh] : app.scene.registry().view<scene::MeshRenderer>().each()) {
-        if (!mesh.model.isValid()) {
-            continue;
-        }
-        auto [it, inserted] = app.models.try_emplace(mesh.model);
-        if (inserted) {
-            app.assets->acquire(mesh.model);
-        }
-        LoadedModel& loaded = it->second;
-        loaded.usedThisFrame = true;
-        if (isBuiltInModel(mesh.model)) {
-            continue;
-        }
-        // New data (first load or hot reload): upload it on the transfer queue. The old copy keeps
-        // drawing until the new one is on the GPU; destroying it is deferred past in-flight frames.
-        const u32 version = app.assets->version(mesh.model);
-        const u32 wanted = loaded.pending.isValid() ? loaded.pendingVersion : loaded.version;
-        if (version != wanted && app.assets->state(mesh.model) == asset::AssetState::Ready) {
-            app.renderer->destroyModel(loaded.pending);
-            loaded.pending = app.renderer->uploadModel(*app.assets->model(mesh.model));
-            loaded.pendingVersion = version;
-        }
-        if (loaded.pending.isValid() && app.renderer->isModelReady(loaded.pending)) {
-            app.renderer->destroyModel(loaded.handle);
-            loaded.handle = loaded.pending;
-            loaded.version = loaded.pendingVersion;
-            loaded.pending = {};
-        }
-    }
-    for (auto it = app.models.begin(); it != app.models.end();) {
-        if (!it->second.usedThisFrame) {
-            app.renderer->destroyModel(it->second.handle);
-            app.renderer->destroyModel(it->second.pending);
-            app.assets->release(it->first);
-            it = app.models.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
 // Folds the newest per-pass GPU timings in: a smoothed value for the editor, and (with --gpu-times,
 // once assets are loaded) the raw samples for the log.
 void trackPassTimes(App& app, bool accumulate)
@@ -297,68 +249,6 @@ void logPassTimes(App& app)
     EMBER_LOG_INFO("  sum of medians: graphics {:.3f} ms, async compute {:.3f} ms", graphics, compute);
 }
 
-void syncEnvironment(App& app)
-{
-    if (!app.environmentAsset.isValid()) {
-        return;
-    }
-    const u32 version = app.assets->version(app.environmentAsset);
-    if (app.useHdr && app.assets->state(app.environmentAsset) == asset::AssetState::Ready &&
-        (!app.environmentApplied || version != app.environmentVersion)) {
-        app.renderer->setEnvironment(app.assets->environment(app.environmentAsset));
-        app.environmentVersion = version;
-        app.environmentApplied = true;
-    } else if (!app.useHdr && !app.environmentApplied) {
-        app.renderer->setEnvironment(nullptr);
-        app.environmentApplied = true;
-    }
-}
-
-// Builds the renderer's flat snapshot from the ECS. The renderer never sees entities.
-void extractRenderScene(App& app)
-{
-    EMBER_PROFILE_FUNCTION();
-    render::RenderScene& out = app.renderScene;
-    out.instances.clear(); // keeps its capacity: no allocation in the steady state
-    entt::registry& registry = app.scene.registry();
-    for (auto [entity, mesh, world] : registry.view<scene::MeshRenderer, scene::WorldTransform>().each()) {
-        const auto it = app.models.find(mesh.model);
-        if (it != app.models.end() && it->second.handle.isValid()) {
-            // The entity id lets the renderer find last frame's transform (motion vectors for TAA).
-            out.instances.push_back({it->second.handle, world.matrix, static_cast<u64>(entt::to_integral(entity)) + 1});
-        }
-    }
-    out.lights.clear();
-    for (auto [entity, light, world] : registry.view<scene::PointLight, scene::WorldTransform>().each()) {
-        render::LocalLight l;
-        l.type = render::LightType::Point;
-        l.position = vec3(world.matrix[3]);
-        l.color = light.color;
-        l.intensity = light.intensity;
-        l.range = light.range;
-        out.lights.push_back(l);
-    }
-    for (auto [entity, light, world] : registry.view<scene::SpotLight, scene::WorldTransform>().each()) {
-        render::LocalLight l;
-        l.type = render::LightType::Spot;
-        l.position = vec3(world.matrix[3]);
-        l.direction = -glm::normalize(vec3(world.matrix[2])); // shines along -Z
-        l.color = light.color;
-        l.intensity = light.intensity;
-        l.range = light.range;
-        l.innerAngle = glm::radians(light.innerAngle);
-        l.outerAngle = glm::radians(light.outerAngle);
-        out.lights.push_back(l);
-    }
-    const auto lights = registry.view<scene::DirectionalLight, scene::WorldTransform>();
-    if (lights.begin() != lights.end()) { // one sun: the first light found
-        const auto [light, world] = lights.get(*lights.begin());
-        out.sun.direction = glm::normalize(vec3(world.matrix[2])); // the light shines along -Z
-        out.sun.color = light.color;
-        out.sun.intensity = light.intensity;
-    }
-}
-
 } // namespace
 
 void FlyCamera::update(render::Camera& camera, platform::Window& window, f32 dt)
@@ -384,7 +274,7 @@ void FlyCamera::update(render::Camera& camera, platform::Window& window, f32 dt)
 
 void setSunAngles(App& app, f32 azimuthDegrees, f32 elevationDegrees)
 {
-    for (auto [entity, light, transform] : app.scene.registry().view<scene::DirectionalLight, scene::Transform>().each()) {
+    for (auto [entity, light, transform] : app.world.scene().registry().view<scene::DirectionalLight, scene::Transform>().each()) {
         const f32 az = glm::radians(azimuthDegrees);
         const f32 el = glm::radians(elevationDegrees);
         const vec3 towardSun(std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az));
@@ -394,7 +284,7 @@ void setSunAngles(App& app, f32 azimuthDegrees, f32 elevationDegrees)
 
 void buildDefaultScene(App& app)
 {
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = app.world.scene();
     scene.clear();
     app.selected = scene::kNullEntity;
 
@@ -446,7 +336,7 @@ void buildDefaultScene(App& app)
 // in a street, frustum culling removes most draws and occlusion culling most of the rest.
 void buildStressScene(App& app, u32 grid)
 {
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = app.world.scene();
     scene.clear();
     app.selected = scene::kNullEntity;
 
@@ -546,27 +436,26 @@ int main(int argc, char** argv)
     app.device->initImGui();
 
     // --- Scene ---------------------------------------------------------------------------------
-    {
-        const render::ModelHandle shapes = app.renderer->uploadModel(makeTestShapes());
-        app.models[kTestSceneModel] = LoadedModel{shapes, 1, true};
-        app.models[kStressSphereModel] = LoadedModel{app.renderer->uploadModel(makeStressSphere()), 1, true};
-        app.models[kStressBoxModel] = LoadedModel{app.renderer->uploadModel(makeStressBox()), 1, true};
-    }
+    app.world.registerBuiltInModel(*app.renderer, kTestSceneModel, makeTestShapes());
+    app.world.registerBuiltInModel(*app.renderer, kStressSphereModel, makeStressSphere());
+    app.world.registerBuiltInModel(*app.renderer, kStressBoxModel, makeStressBox());
     if (options.stressGrid > 0) {
         buildStressScene(app, options.stressGrid);
-    } else if (!(fs::exists(options.scenePath) && options.capture.empty() && app.scene.loadFile(options.scenePath))) {
+    } else if (!(fs::exists(options.scenePath) && options.capture.empty() && app.world.scene().loadFile(options.scenePath))) {
         buildDefaultScene(app); // automated captures always use the default scene
     }
     if (options.sun) {
         setSunAngles(app, (*options.sun)[0], (*options.sun)[1]);
     }
-    app.environmentAsset = app.assets->findBySource("hdri/sky.hdr");
-    app.useHdr = options.useHdr && app.environmentAsset.isValid();
-    if (app.environmentAsset.isValid()) {
-        app.assets->acquire(app.environmentAsset);
+    app.hdrSky = app.assets->findBySource("hdri/sky.hdr");
+    if (app.hdrSky.isValid()) {
+        app.assets->acquire(app.hdrSky); // keep it loaded, so the editor can switch skies at once
+        if (options.useHdr) {
+            app.world.setEnvironment(app.hdrSky);
+        }
     }
 
-    render::Camera& camera = app.renderScene.camera;
+    render::Camera& camera = app.world.camera();
     camera.position = vec3(0.0f, 1.6f, 4.5f);
     camera.pitch = glm::radians(-10.0f);
     if (options.stressGrid > 0) {
@@ -582,7 +471,7 @@ int main(int argc, char** argv)
         camera.pitch = glm::radians(c[4]);
     }
     if (!options.capture.empty()) {
-        app.scene.registry().clear<scene::Spin>(); // deterministic screenshots
+        app.world.scene().registry().clear<scene::Spin>(); // deterministic screenshots
     }
 
     // --- Main loop -----------------------------------------------------------------------------
@@ -608,11 +497,11 @@ int main(int argc, char** argv)
         app.assets->update();
         app.renderer->reloadChangedShaders();
         app.fly.update(camera, *app.window, dt);
-        spinSystem(app.scene, dt);
-        app.scene.updateTransforms(app.jobs.get());
-        syncModels(app);
-        syncEnvironment(app);
-        extractRenderScene(app);
+        spinSystem(app.world.scene(), dt);
+        app.world.scene().updateTransforms(app.jobs.get());
+        app.world.syncModels(*app.assets, *app.renderer);
+        app.world.syncEnvironment(*app.assets, *app.renderer);
+        app.world.extract();
         trackPassTimes(app, options.logGpuTimes && readyFrames > 0);
 
         app.device->beginImGuiFrame();
@@ -633,7 +522,7 @@ int main(int argc, char** argv)
         }
 
         if (rhi::CommandList* cmd = app.device->beginFrame()) {
-            app.renderer->render(*cmd, app.renderScene);
+            app.renderer->render(*cmd, app.world.renderScene());
             if (options.capture.empty() || options.captureUi) {
                 app.device->renderImGui(*cmd);
             }
@@ -652,10 +541,7 @@ int main(int argc, char** argv)
     if (options.logGpuTimes) {
         logPassTimes(app);
     }
-    for (auto& [guid, loaded] : app.models) {
-        app.renderer->destroyModel(loaded.handle);
-        app.renderer->destroyModel(loaded.pending);
-    }
+    app.world.destroyModels(*app.renderer);
     app.assets.reset();
     app.renderer.reset();
     app.device->shutdownImGui();

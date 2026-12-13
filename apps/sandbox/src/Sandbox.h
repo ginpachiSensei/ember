@@ -6,6 +6,7 @@
 #include "ember/platform/Window.h"
 #include "ember/render/Renderer.h"
 #include "ember/rhi/Device.h"
+#include "ember/runtime/World.h"
 #include "ember/scene/Scene.h"
 
 #include <array>
@@ -13,7 +14,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace sandbox {
@@ -24,10 +24,6 @@ using namespace ember;
 inline constexpr Guid kTestSceneModel{0x00000000000e3be4ull, 0x0000000000000001ull};
 inline constexpr Guid kStressSphereModel{0x00000000000e3be4ull, 0x0000000000000002ull}; // for the stress scene
 inline constexpr Guid kStressBoxModel{0x00000000000e3be4ull, 0x0000000000000003ull};
-inline bool isBuiltInModel(const Guid& guid)
-{
-    return guid.high == kTestSceneModel.high;
-}
 
 struct Options {
     std::filesystem::path scenePath;
@@ -66,16 +62,6 @@ struct PassTime {
     bool seen = false;        // in the latest timings
 };
 
-// GPU copy of a model asset, re-uploaded when the asset manager reports a new version (hot reload).
-// A new version is uploaded into `pending` while `handle` keeps drawing; they swap once it's on the GPU.
-struct LoadedModel {
-    render::ModelHandle handle;
-    u32 version = 0;
-    render::ModelHandle pending;
-    u32 pendingVersion = 0;
-    bool usedThisFrame = false;
-};
-
 struct App {
     Options options;
     std::unique_ptr<platform::Window> window;
@@ -84,16 +70,11 @@ struct App {
     std::unique_ptr<JobSystem> jobs;
     std::unique_ptr<asset::AssetManager> assets;
 
-    scene::Scene scene;
+    runtime::World world;
     scene::Entity selected = scene::kNullEntity;
-    std::unordered_map<Guid, LoadedModel> models;
-    render::RenderScene renderScene;
     FlyCamera fly;
 
-    Guid environmentAsset;
-    u32 environmentVersion = 0;
-    bool useHdr = false;
-    bool environmentApplied = false;
+    Guid hdrSky; // content/hdri/sky.hdr, if it was cooked
 
     bool requestScreenshot = false;
     std::array<f32, 120> frameTimesMs{};
