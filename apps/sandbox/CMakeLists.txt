@@ -3,8 +3,7 @@ add_executable(ember_sandbox
     src/Editor.cpp
     src/Sandbox.h
 )
-target_link_libraries(ember_sandbox PRIVATE
-    ember::core ember::platform ember::rhi ember::scene ember::asset ember::render ember::debugui)
+target_link_libraries(ember_sandbox PRIVATE ember::runtime)
 add_dependencies(ember_sandbox ember_cook) # assets are cooked before the sandbox runs
 
 # Development paths: source content, cooked output, and the cooker (for asset hot reload).

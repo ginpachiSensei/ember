@@ -29,6 +29,7 @@ add_subdirectory(tools/cooker)
 add_subdirectory(shaders)
 add_subdirectory(engine/render)
 add_subdirectory(engine/debugui)
+add_subdirectory(engine/runtime)
 
 # Applications
 add_subdirectory(apps/sandbox)
