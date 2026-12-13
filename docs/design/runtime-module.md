@@ -1,6 +1,15 @@
 # Design: the `runtime` module (engine loop)
 
-Status: **proposed, not started**. Written 2026-12-02, against `phase-5-gpu-driven`.
+Status: **implemented** 2026-12-13 in `engine/runtime`. Written 2026-12-02, against
+`phase-5-gpu-driven`; the text below is the original proposal. Where the code differs:
+
+- `World::registerBuiltInModel` also takes the `Renderer`, since it uploads right away. Built-ins are
+  a flag on the loaded model instead of a separate set.
+- `World` exposes `camera()` and a read-only `renderScene()`: nothing else in the snapshot is the app's to write.
+- `EngineDesc`, `CaptureDesc` and `parseEngineArgs` (which returns the leftover arguments) have their
+  own header, `EngineDesc.h`.
+- The loop is `Engine::loop`; `run()` creates the engine and calls the app's `onInit` and `onShutdown` around it.
+- Steps 3 and 4 of the migration were one commit, because `Engine` takes its flags through `EngineDesc`.
 
 ## Problem
 

@@ -27,8 +27,8 @@ Conventions: engine code doesn't throw exceptions (it returns errors or fails fa
 ## Layers
 
 ```
-apps/        sandbox, editor, game
-runtime      engine loop, world, system scheduling          (planned: docs/design/runtime-module.md)
+apps/        sandbox (later: editor, game)
+runtime      Engine (services, frame loop), World, Application interface
 render       render graph; GPU-driven PBR renderer (visibility buffer or forward): shadows, IBL (async compute), sky, tonemap; shader hot reload
 physics / audio / anim                                      (planned)
 scene        EnTT world: transforms, hierarchy, scene files
@@ -202,6 +202,45 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
   scene (10th-90th percentile of log luminance) and maps it to middle grey, then "Compensation (EV)"
   shifts it.
 - **Features** (shadows, GI, post) each add passes, so a technique can be swapped (e.g. DDGI to SDF-based GI) without touching the rest.
+
+## Engine loop
+
+A program built on Ember implements `runtime::Application` and calls `runtime::run(app, desc)`.
+It never creates a window, a device or a loop of its own:
+
+```cpp
+class MyGame final : public runtime::Application {
+    bool onInit(runtime::Engine& engine) override;            // build the scene, place the camera
+    void onUpdate(runtime::Engine& engine, f32 dt) override;  // game systems
+};
+
+int main(int argc, char** argv)
+{
+    runtime::EngineDesc desc;                                 // title, content paths, settings
+    const auto rest = runtime::parseEngineArgs(argc, argv, desc); // what's left is the game's
+    MyGame game;
+    return runtime::run(game, desc);
+}
+```
+
+- **`Engine`** owns the services (window, device, renderer, jobs, assets, the ImGui context) and
+  shuts them down in one place, in a fixed order. It is passed to every hook; there is no global.
+- **`World`** owns the ECS scene and what connects it to the renderer: the GPU copy of each
+  referenced model (with hot-reload swaps), the environment, and the render scene snapshot.
+- **`Application`** hooks: `onInit`, `onUpdate`, `onImGui`, `onShutdown`.
+
+Each frame, in `Engine::loop`:
+
+1. Platform: input, resize, minimize.
+2. Finished asset loads, then hot reload of assets and shaders.
+3. `onUpdate`: the game. (A fixed timestep will go here.)
+4. Transforms -> model and environment residency -> render scene -> frame stats.
+5. `onImGui`.
+6. Render, plus screenshots and automated captures (`--capture`).
+
+`apps/sandbox` is the first such program: its scenes, fly camera and editor panels. A separate
+editor or game is a new folder in `apps/` that links `ember::runtime`. The reasoning behind the
+module is in [design/runtime-module.md](design/runtime-module.md).
 
 ## Frame model (target)
 

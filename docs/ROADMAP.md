@@ -59,8 +59,8 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 - [ ] TAA upscaler (TSR-like); FSR/DLSS integration
 
 ## Phase 9: Game layer
-- [ ] `runtime` module: the engine owns its services and the frame loop; apps implement `Application`
-      ([design](design/runtime-module.md)). Do this before any second app, or before physics/scripting
+- [x] `runtime` module: the engine owns its services and the frame loop; apps implement `Application`
+      ([design](design/runtime-module.md))
 - [ ] Jolt physics, animation, audio (miniaudio), scripting, ImGui editor
 
 ## Phase 10: Scale
