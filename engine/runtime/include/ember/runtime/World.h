@@ -35,6 +35,9 @@ public:
     void setEnvironment(const Guid& environment);
     const Guid& environment() const { return m_environment; }
 
+private:
+    friend class Engine; // drives the world: one sync + extract per frame
+
     // Scene -> render scene, in three steps, once per frame after the transforms are updated.
     void syncModels(asset::AssetManager& assets, render::Renderer& renderer);
     void syncEnvironment(asset::AssetManager& assets, render::Renderer& renderer);
@@ -42,7 +45,6 @@ public:
     // Frees the GPU models. Call with the GPU idle.
     void destroyModels(render::Renderer& renderer);
 
-private:
     // GPU copy of a model, re-uploaded when the asset manager reports a new version (hot reload).
     // A new version is uploaded into `pending` while `handle` keeps drawing; they swap once it's on the GPU.
     struct LoadedModel {
