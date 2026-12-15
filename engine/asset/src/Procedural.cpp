@@ -49,10 +49,16 @@ u32 addSphereMesh(Model& model, u32 material, f32 radius, u32 segments, u32 ring
     for (u32 r = 0; r <= rings; ++r) {
         const f32 v = static_cast<f32>(r) / static_cast<f32>(rings);
         const f32 theta = v * pi; // 0 at the top
+        // The poles and the seam must land on exactly the same positions as their neighbors
+        // (sin(pi) and cos(2 pi) are a few ulps off in floats), or the mesh is open there: the LOD
+        // simplifier matches vertices by exact position, and would treat the seam as a border.
+        const f32 sinTheta = r == 0 || r == rings ? 0.0f : std::sin(theta);
+        const f32 cosTheta = r == 0 ? 1.0f : r == rings ? -1.0f : std::cos(theta);
         for (u32 s = 0; s <= segments; ++s) {
             const f32 u = static_cast<f32>(s) / static_cast<f32>(segments);
-            const f32 phi = u * 2.0f * pi;
-            const vec3 n(std::sin(theta) * std::cos(phi), std::cos(theta), -std::sin(theta) * std::sin(phi));
+            const f32 phi = s == segments ? 0.0f : u * 2.0f * pi; // the seam repeats the first column
+            // (+ 0.0f turns -0 into +0: the two would hash differently as positions)
+            const vec3 n(sinTheta * std::cos(phi) + 0.0f, cosTheta, -sinTheta * std::sin(phi) + 0.0f);
             vertices.push_back({n * radius, n, vec2(u, v)});
         }
     }
