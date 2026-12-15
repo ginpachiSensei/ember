@@ -19,7 +19,7 @@ target_link_libraries(ember_asset PUBLIC ember::core PRIVATE meshoptimizer::mesh
 ember_configure_target(ember_asset "engine")
 
 if(EMBER_BUILD_TESTS)
-    add_executable(ember_asset_tests ../core/tests/TestMain.cpp tests/MeshletTests.cpp)
+    add_executable(ember_asset_tests ../core/tests/TestMain.cpp tests/MeshletTests.cpp tests/ClusterLodTests.cpp)
     target_link_libraries(ember_asset_tests PRIVATE ember::asset doctest::doctest)
     ember_configure_target(ember_asset_tests "tests")
     add_test(NAME ember_asset_tests COMMAND ember_asset_tests)

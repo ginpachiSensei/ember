@@ -11,7 +11,7 @@
 
 namespace ember::asset {
 
-inline constexpr u32 kCookedModelVersion = 2; // 2: meshlets
+inline constexpr u32 kCookedModelVersion = 3; // 2: meshlets, 3: cluster LOD DAG
 inline constexpr u32 kCookedEnvironmentVersion = 1;
 
 // Fills in every image's full mip chain (sRGB-correct filtering for color images).

@@ -28,7 +28,7 @@ namespace fs = std::filesystem;
 namespace {
 
 // Bump when the cooked output changes, so everything re-cooks once.
-constexpr u32 kCookerVersion = 2; // 2: meshlets
+constexpr u32 kCookerVersion = 3; // 2: meshlets, 3: cluster LOD DAG
 
 struct Task {
     fs::path source;      // absolute
