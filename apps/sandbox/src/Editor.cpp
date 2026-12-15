@@ -20,9 +20,9 @@ namespace {
 
 constexpr const char* kEntityPayload = "EMBER_ENTITY";
 
-void drawEntityNode(App& app, scene::Entity entity)
+void drawEntityNode(Sandbox& app, runtime::Engine& engine, scene::Entity entity)
 {
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = engine.world().scene();
     bool hasChildren = false;
     scene.forEachChild(entity, [&](scene::Entity) { hasChildren = true; });
 
@@ -58,18 +58,18 @@ void drawEntityNode(App& app, scene::Entity entity)
         std::vector<scene::Entity> children;
         scene.forEachChild(entity, [&](scene::Entity c) { children.push_back(c); });
         for (scene::Entity child : children) {
-            drawEntityNode(app, child);
+            drawEntityNode(app, engine, child);
         }
         ImGui::TreePop();
     }
 }
 
-void drawScenePanel(App& app)
+void drawScenePanel(Sandbox& app, runtime::Engine& engine)
 {
     ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - 436, 16), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(420, 300), ImGuiCond_FirstUseEver);
     ImGui::Begin(ICON_FA_SITEMAP "  Scene");
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = engine.world().scene();
 
     if (ImGui::Button(ICON_FA_PLUS)) {
         app.selected = scene.create("Entity", app.selected);
@@ -96,11 +96,11 @@ void drawScenePanel(App& app)
     }
     ImGui::SameLine();
     if (ImGui::Button(ICON_FA_ROTATE_LEFT " Reset")) {
-        buildDefaultScene(app);
+        app.buildDefaultScene(engine);
     }
     ImGui::SameLine();
     if (ImGui::Button(ICON_FA_CITY " Stress")) {
-        buildStressScene(app, 48);
+        app.buildStressScene(engine, 48);
     }
     ImGui::SetItemTooltip("Replace the scene with a 48 x 48 block city (~5.5k draws) to load GPU culling");
     ImGui::Separator();
@@ -108,7 +108,7 @@ void drawScenePanel(App& app)
     std::vector<scene::Entity> roots;
     scene.forEachRoot([&](scene::Entity e) { roots.push_back(e); });
     for (scene::Entity root : roots) {
-        drawEntityNode(app, root);
+        drawEntityNode(app, engine, root);
     }
     // Dropping on empty space makes the entity a root again.
     ImGui::InvisibleButton("##drop-root", ImVec2(-1, std::max(ImGui::GetContentRegionAvail().y, 20.0f)));
@@ -121,12 +121,12 @@ void drawScenePanel(App& app)
     ImGui::End();
 }
 
-void drawInspector(App& app)
+void drawInspector(Sandbox& app, runtime::Engine& engine)
 {
     ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x - 436, 330), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(420, 420), ImGuiCond_FirstUseEver);
     ImGui::Begin(ICON_FA_SLIDERS "  Inspector");
-    scene::Scene& scene = app.scene;
+    scene::Scene& scene = engine.world().scene();
     const scene::Entity e = app.selected;
     if (!scene.valid(e)) {
         ImGui::TextDisabled("Select an entity in the Scene panel.");
@@ -163,7 +163,7 @@ void drawInspector(App& app)
                     if (ImGui::Selectable("Test shapes (built in)")) {
                         renderer.model = kTestSceneModel;
                     }
-                    for (const asset::ManifestEntry& entry : app.assets->manifest().entries) {
+                    for (const asset::ManifestEntry& entry : engine.assets().manifest().entries) {
                         if (entry.type == asset::AssetType::Model && ImGui::Selectable(entry.source.c_str())) {
                             renderer.model = entry.guid;
                         }
@@ -193,11 +193,11 @@ const char* queueLabel(render::RGQueue queue)
 }
 
 // What the renderer's frame graph compiled into: passes, submissions, transient memory.
-void drawRenderGraph(App& app)
+void drawRenderGraph(runtime::Engine& engine)
 {
-    const render::RenderGraph& graph = app.renderer->graph();
+    const render::RenderGraph& graph = engine.renderer().graph();
     const render::RGStats& stats = graph.stats();
-    const rhi::Device::FrameStats deviceStats = app.device->lastFrameStats();
+    const rhi::Device::FrameStats deviceStats = engine.device().lastFrameStats();
     constexpr f64 kMiB = 1024.0 * 1024.0;
 
     ImGui::Text("%u passes (%u culled), %u submissions, %u barriers", stats.passes, stats.culledPasses,
@@ -206,11 +206,11 @@ void drawRenderGraph(App& app)
                 static_cast<f64>(stats.transientBytes) / kMiB);
     ImGui::TextDisabled("Heap per frame in flight: %.1f MiB", static_cast<f64>(stats.heapBytes) / kMiB);
     for (rhi::QueueType q : {rhi::QueueType::Compute, rhi::QueueType::Transfer}) {
-        const rhi::Device::QueueInfo info = app.device->queueInfo(q);
+        const rhi::Device::QueueInfo info = engine.device().queueInfo(q);
         ImGui::TextDisabled("%s queue: %s (family %u)", q == rhi::QueueType::Compute ? "Compute" : "Transfer",
                             info.dedicated ? "separate" : "shares graphics", info.family);
     }
-    ImGui::TextDisabled("Environment bakes on async compute: %u", app.renderer->stats().environmentBakes);
+    ImGui::TextDisabled("Environment bakes on async compute: %u", engine.renderer().stats().environmentBakes);
 
     if (ImGui::BeginTable("##passes", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
         ImGui::TableSetupColumn("Pass");
@@ -259,7 +259,7 @@ void drawRenderGraph(App& app)
     }
 }
 
-void drawEnginePanel(App& app)
+void drawEnginePanel(runtime::Engine& engine)
 {
     // Starts collapsed, next to the main panel; expand it from its title bar.
     ImGui::SetNextWindowPos(ImVec2(432, 16), ImGuiCond_FirstUseEver);
@@ -288,35 +288,35 @@ void drawEnginePanel(App& app)
             }
             ImGui::EndTable();
         }
-        const render::RenderStats& stats = app.renderer->stats();
+        const render::RenderStats& stats = engine.renderer().stats();
         ImGui::TextDisabled("Renderer frame scratch: %.1f / %.0f KB", static_cast<f64>(stats.frameMemoryUsed) / 1024.0,
                             static_cast<f64>(stats.frameMemoryCapacity) / 1024.0);
-        const rhi::Device::MemoryUsage gpu = app.device->gpuMemory();
+        const rhi::Device::MemoryUsage gpu = engine.device().gpuMemory();
         ImGui::TextDisabled("GPU memory: %.0f / %.0f MB", static_cast<f64>(gpu.usedBytes) / (1024.0 * 1024.0),
                             static_cast<f64>(gpu.budgetBytes) / (1024.0 * 1024.0));
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_LIST_CHECK "  Jobs")) {
-        ImGui::Text("%u threads (main + %u workers)", app.jobs->threadCount(), app.jobs->threadCount() - 1);
+        ImGui::Text("%u threads (main + %u workers)", engine.jobs().threadCount(), engine.jobs().threadCount() - 1);
         ImGui::TextDisabled("World transforms and asset loads run on the workers.");
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_DIAGRAM_PROJECT "  Render graph", ImGuiTreeNodeFlags_DefaultOpen)) {
-        drawRenderGraph(app);
+        drawRenderGraph(engine);
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_BOX_ARCHIVE "  Assets", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::TextDisabled("Edit a file in content/ and it re-cooks and reloads.");
-        for (const asset::ManifestEntry& entry : app.assets->manifest().entries) {
+        for (const asset::ManifestEntry& entry : engine.assets().manifest().entries) {
             ImGui::PushID(entry.cooked.c_str());
-            const asset::AssetState state = app.assets->state(entry.guid);
+            const asset::AssetState state = engine.assets().state(entry.guid);
             ImGui::Text("%s", entry.source.c_str());
             ImGui::SameLine();
-            ImGui::TextDisabled("%s v%u", asset::assetStateName(state), app.assets->version(entry.guid));
+            ImGui::TextDisabled("%s v%u", asset::assetStateName(state), engine.assets().version(entry.guid));
             if (state != asset::AssetState::Unloaded) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton(ICON_FA_ROTATE)) {
-                    app.assets->reload(entry.guid);
+                    engine.assets().reload(entry.guid);
                 }
             }
             ImGui::PopID();
@@ -325,14 +325,13 @@ void drawEnginePanel(App& app)
     ImGui::End();
 }
 
-void drawRenderPanel(App& app)
+void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
 {
     const ImGuiIO& io = ImGui::GetIO();
-    render::Renderer& renderer = *app.renderer;
+    render::Renderer& renderer = engine.renderer();
     render::RenderSettings& settings = renderer.settings();
 
-    app.frameTimesMs[app.frameTimeIndex] = io.DeltaTime * 1000.0f;
-    app.frameTimeIndex = (app.frameTimeIndex + 1) % app.frameTimesMs.size();
+    const runtime::EngineStats& engineStats = engine.stats();
 
     ImGui::SetNextWindowPos(ImVec2(16, 16), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(400, 0), ImGuiCond_FirstUseEver);
@@ -342,19 +341,19 @@ void drawRenderPanel(App& app)
         ImGui::Text("%.1f FPS", io.Framerate);
         ImGui::SameLine();
         ImGui::TextDisabled("(%.2f ms)", 1000.0f / io.Framerate);
-        ImGui::PlotLines("##frametimes", app.frameTimesMs.data(), static_cast<int>(app.frameTimesMs.size()),
-                         static_cast<int>(app.frameTimeIndex), "frame time (ms)", 0.0f, 33.3f, ImVec2(-1, 60));
+        ImGui::PlotLines("##frametimes", engineStats.frameTimesMs.data(), static_cast<int>(engineStats.frameTimesMs.size()),
+                         static_cast<int>(engineStats.frameTimeIndex), "frame time (ms)", 0.0f, 33.3f, ImVec2(-1, 60));
         const render::RenderStats& stats = renderer.stats();
-        ImGui::TextDisabled("%s", app.device->gpuName());
-        ImGui::TextDisabled("%u x %u  |  %u point/spot lights", app.device->backbufferWidth(),
-                            app.device->backbufferHeight(), stats.lights);
+        ImGui::TextDisabled("%s", engine.device().gpuName());
+        ImGui::TextDisabled("%u x %u  |  %u point/spot lights", engine.device().backbufferWidth(),
+                            engine.device().backbufferHeight(), stats.lights);
         ImGui::TextDisabled("%u indirect calls", stats.indirectCalls);
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_STOPWATCH "  GPU time per pass")) {
         f32 graphics = 0.0f;
         f32 compute = 0.0f;
-        for (const PassTime& p : app.passTimes) {
+        for (const runtime::PassTime& p : engineStats.passTimes) {
             if (p.depth == 0) {
                 (p.queue == rhi::QueueType::Graphics ? graphics : compute) += p.smoothedMs;
             }
@@ -364,7 +363,7 @@ void drawRenderPanel(App& app)
         ImGui::Text("Graphics: %.2f ms", graphics);
         ImGui::Text("Async compute: %.2f ms", compute);
         if (ImGui::BeginTable("##gputimes", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
-            for (const PassTime& p : app.passTimes) {
+            for (const runtime::PassTime& p : engineStats.passTimes) {
                 ImGui::TableNextColumn();
                 const f32 indent = static_cast<f32>(p.depth) * 12.0f; // Indent(0) would use the default width
                 if (indent > 0.0f) {
@@ -389,7 +388,7 @@ void drawRenderPanel(App& app)
 
     if (ImGui::CollapsingHeader(ICON_FA_FILTER "  GPU culling", ImGuiTreeNodeFlags_DefaultOpen)) {
         const render::RenderStats& stats = renderer.stats();
-        const bool hasMeshShaders = app.device->features().meshShaders;
+        const bool hasMeshShaders = engine.device().features().meshShaders;
         ImGui::BeginDisabled(!hasMeshShaders);
         ImGui::Checkbox("Mesh shaders", &settings.meshShaders);
         ImGui::EndDisabled();
@@ -453,16 +452,17 @@ void drawRenderPanel(App& app)
             ImGui::SliderFloat("SSAO intensity", &settings.ssaoIntensity, 0.0f, 4.0f);
         }
         if (ImGui::Button(ICON_FA_IMAGE "  Screenshot (F12)")) {
-            app.requestScreenshot = true;
+            engine.requestScreenshot();
         }
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_SUN "  Environment", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::SliderFloat("IBL intensity", &settings.iblIntensity, 0.0f, 3.0f);
         ImGui::SliderFloat("Sky intensity", &settings.skyIntensity, 0.0f, 3.0f);
-        ImGui::BeginDisabled(!app.environmentAsset.isValid());
-        if (ImGui::Checkbox("HDR sky (hdri/sky.hdr)", &app.useHdr)) {
-            app.environmentApplied = false;
+        ImGui::BeginDisabled(!app.hdrSky.isValid());
+        bool useHdr = engine.world().environment().isValid();
+        if (ImGui::Checkbox("HDR sky (hdri/sky.hdr)", &useHdr)) {
+            engine.world().setEnvironment(useHdr ? app.hdrSky : Guid{});
         }
         ImGui::EndDisabled();
         ImGui::TextDisabled("The sun is the \"Sun\" entity: rotate it in the Inspector.");
@@ -509,12 +509,12 @@ void drawRenderPanel(App& app)
 
 } // namespace
 
-void drawEditor(App& app)
+void drawEditor(Sandbox& app, runtime::Engine& engine)
 {
-    drawRenderPanel(app);
-    drawScenePanel(app);
-    drawInspector(app);
-    drawEnginePanel(app);
+    drawRenderPanel(app, engine);
+    drawScenePanel(app, engine);
+    drawInspector(app, engine);
+    drawEnginePanel(engine);
 }
 
 } // namespace sandbox
