@@ -22,6 +22,7 @@ void msMain(uint lane : SV_GroupIndex, uint3 groupId : SV_GroupID, in payload Pa
     for (uint i = lane; i < m.vertexCount; i += TASK_GROUP_SIZE) {
         Vertex v = draw.vertices[draw.meshletVertices[m.vertexOffset + i]];
         verts[i] = mainVertex(draw, v, payload.drawIndex, cluster);
+        verts[i].lodLevel = draw.meshletLods[meshletIndex].level;
     }
     for (uint t = lane; t < m.triangleCount; t += TASK_GROUP_SIZE) {
         tris[t] = meshletTriangle(draw, m, t);

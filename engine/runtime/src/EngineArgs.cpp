@@ -30,6 +30,10 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.render.occlusionCulling = false;
         } else if (arg == "--no-frustum") {
             desc.render.frustumCulling = false;
+        } else if (arg == "--no-lod") {
+            desc.render.clusterLod = false;
+        } else if (arg == "--lod-error" && hasValue) {
+            desc.render.lodErrorPixels = std::stof(argv[++i]);
         } else if (arg == "--no-meshlet-culling") {
             desc.render.meshletCulling = false;
         } else if (arg == "--no-async-compute") {

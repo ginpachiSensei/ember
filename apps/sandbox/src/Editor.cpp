@@ -404,6 +404,14 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::TextDisabled(stats.visibilityBuffer ? "(ids + resolve)" : "(forward)");
+        ImGui::BeginDisabled(!stats.meshShaders);
+        ImGui::Checkbox("Cluster LOD", &settings.clusterLod);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::BeginDisabled(!settings.clusterLod);
+        ImGui::SliderFloat("Error (px)", &settings.lodErrorPixels, 0.25f, 32.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
 
         ImGui::Text("Draws: %u", stats.draws);
         ImGui::TextDisabled("  drawn %u early + %u late", stats.drawsEarly, stats.drawsLate);
@@ -435,7 +443,8 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         }
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
-                               "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles"};
+                               "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles",
+                               "LOD levels"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);
