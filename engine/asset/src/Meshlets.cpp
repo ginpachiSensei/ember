@@ -21,10 +21,15 @@ constexpr f32 kSimplifyRatio = 0.5f;    // each group is simplified to half its 
 constexpr f32 kMinReduction = 0.85f;    // ...and must lose at least 15%, or it is kept as it is
 constexpr u32 kMaxLevels = 24;          // a safety net: levels halve, so real meshes stop far earlier
 // Attribute weights for the simplifier, relative to the primitive's radius (errors are absolute,
-// in model units). Normals steer which edges collapse first and make curved, lit surfaces keep
-// detail a bit longer; UVs keep textures from swimming. Small, so the error stays mostly geometric.
-constexpr f32 kNormalWeight = 0.02f;
-constexpr f32 kUvWeight = 0.02f;
+// in model units). They count in the reported error too, so they decide how long shading detail
+// lasts, not just which edges collapse first: an error under a pixel can still bend the normals
+// (and UVs, which carry the normal map) across many pixels. At 0.02 the Damaged Helmet's visor
+// reflection turned streaky 30 m away; 0.3 matches full detail there at ~10% of the triangles.
+constexpr f32 kNormalWeight = 0.3f;
+constexpr f32 kUvWeight = 0.3f;
+// Collapses may cross UV seams (the attribute error above prices them). Without this every UV
+// island border is frozen, and the Damaged Helmet stops at ~1.3k of its 15k triangles, not 29.
+constexpr u32 kSimplifyOptions = meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPermissive;
 
 constexpr u32 kNoGroup = ~0u;
 constexpr u32 kManyGroups = ~0u - 1;
@@ -189,7 +194,7 @@ u32 buildLods(const Source& source, std::vector<Cluster>& clusters, f32 primitiv
                 const usize count = meshopt_simplifyWithAttributes(
                     out.data(), local.indices.data(), local.indices.size(), &local.vertices[0].position.x,
                     local.vertices.size(), sizeof(Vertex), &local.vertices[0].normal.x, sizeof(Vertex), attributeWeights, 5,
-                    lock.data(), target, std::numeric_limits<f32>::max(), meshopt_SimplifyErrorAbsolute, &error);
+                    lock.data(), target, std::numeric_limits<f32>::max(), kSimplifyOptions, &error);
                 if (static_cast<f32>(count) <= static_cast<f32>(indices.size()) * kMinReduction) {
                     out.resize(count);
                     local.indices = std::move(out);
