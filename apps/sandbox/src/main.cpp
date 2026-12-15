@@ -12,8 +12,9 @@
 //   --no-validation      run Debug builds without the Vulkan validation layer
 //   --camera x,y,z,yaw,pitch   start camera (degrees)       --sun azimuth,elevation (degrees)
 //   --view <n>           debug view (0 lit, 1 base color, 2 normals, 3 roughness, 4 metallic, 5 AO, 6 shadow,
-//                        7 cascades, 8 SSAO, 9 lights per cluster, 10 meshlets)
+//                        7 cascades, 8 SSAO, 9 lights per cluster, 10 meshlets, 11 triangles)
 //   --no-mesh-shaders    draw with vertex shaders + indirect draws even if mesh shaders are available
+//   --no-visibility-buffer   forward shading (depth prepass + main pass) instead of visibility buffer + resolve
 //   --no-occlusion       GPU frustum culling only (no two-pass Hi-Z occlusion culling)
 //   --no-frustum         no frustum culling        --no-meshlet-culling   no per-meshlet culling (task shader)
 //   --stress <n>         stress scene: n x n city blocks (~2.4 draws each) instead of the default scene
@@ -88,6 +89,8 @@ Options parseOptions(int argc, char** argv)
             options.frustumCulling = false;
         } else if (arg == "--no-meshlet-culling") {
             options.meshletCulling = false;
+        } else if (arg == "--no-visibility-buffer") {
+            options.visibilityBuffer = false;
         } else if (arg == "--stress" && hasValue) {
             options.stressGrid = static_cast<u32>(std::stoul(argv[++i]));
         } else if (arg == "--no-vsync") {
@@ -522,6 +525,7 @@ int main(int argc, char** argv)
     app.renderer->settings().occlusionCulling = options.occlusionCulling;
     app.renderer->settings().frustumCulling = options.frustumCulling;
     app.renderer->settings().meshletCulling = options.meshletCulling;
+    app.renderer->settings().visibilityBuffer = options.visibilityBuffer;
     app.renderer->settings().asyncCompute = options.asyncCompute;
 
     app.jobs = std::make_unique<JobSystem>();

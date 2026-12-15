@@ -29,7 +29,7 @@ Conventions: engine code doesn't throw exceptions (it returns errors or fails fa
 ```
 apps/        sandbox, editor, game
 runtime      engine loop, world, system scheduling          (planned: docs/design/runtime-module.md)
-render       render graph; forward PBR renderer: shadows, IBL (async compute), sky, tonemap; shader hot reload
+render       render graph; GPU-driven PBR renderer (visibility buffer or forward): shadows, IBL (async compute), sky, tonemap; shader hot reload
 physics / audio / anim                                      (planned)
 scene        EnTT world: transforms, hierarchy, scene files
 asset        cooked formats, AssetManager (async, ref-counted, hot reload), glTF/HDR importers
@@ -121,19 +121,43 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
   5. creates (or reuses from a per-frame-slot cache) the placed textures and buffers.
   `execute()` records each pass with its barriers, begins/ends rendering for raster passes, submits
   every submission but the last graphics one, which goes into the frame's main list.
-- **The frame today** (forward+; async compute passes in brackets):
+- **The frame today** (visibility buffer; async compute passes in brackets):
 
   ```
   [IBL bake, only when the sky changes]   [light culling: lights -> 16x9x24 clusters]
-  cull (early) -> depth prepass (early) -> Hi-Z pyramid -> cull (late) -> depth prepass (late)
+  cull (early) -> visibility (early) -> Hi-Z pyramid -> cull (late) -> visibility (late)
   -> view depth -> [SSAO -> SSAO blur]
                    [cull (shadows)] -> shadow cascades (4 in one atlas)   <- overlaps SSAO
-  main pass (early + late lists; sun + CSM, clustered lights, IBL x SSAO; writes HDR + motion vectors), sky
+  material resolve (compute: per pixel, sun + CSM, clustered lights, IBL x SSAO, sky; HDR + motion vectors)
   -> TAA (history ping-pong) -> bloom (half-res mip chain) -> auto exposure (histogram) -> tonemap -> ImGui
   ```
 
-  The depth prepass lets the main pass test GreaterEqual without writing depth, so each pixel is
-  shaded once. Push constants only carry addresses and indices.
+  Forward shading (`--no-visibility-buffer`, and always without mesh shaders) replaces the
+  visibility passes with depth prepasses and the resolve with a main pass that draws the early and
+  late lists again and tests GreaterEqual without writing depth, so each pixel is shaded once, plus
+  the sky. Push constants only carry addresses and indices.
+- **Visibility buffer** (Phase 6). The camera's geometry is rasterized once, into depth plus an
+  `R32Uint` id per pixel: `(slot + 1) << 7 | triangle` (0 = background). The task shaders append
+  every meshlet they keep to a **visible cluster list** of (draw, meshlet) pairs, one atomic per
+  workgroup, and `slot` is the meshlet's place in it; 7 bits cover a meshlet's 124 triangles, 25
+  bits the slots. The mesh shader writes the id as `gl_PrimitiveID` (which is why mesh shaders are
+  only enabled together with `geometryShader`); opaque fragments just return it, masked ones look up
+  their material and alpha test first.
+  - *Material resolve* (`material_resolve.slang`, one thread per pixel): id -> cluster -> the
+    triangle's three vertices, projected exactly as rasterized; perspective-correct barycentrics
+    from 2D homogeneous coordinates (Olano & Greer; no per-vertex divide, so triangles crossing the
+    near plane work), and their one-pixel differences, which give position/uv derivatives for
+    `SampleGrad` and for normal mapping. Shading is `core/Shading.slang`, the same code the forward
+    fragment shader calls.
+  - Forward and visibility buffer captures match within 4/255 except along triangle edges
+    (fragment `ddx`/`ddy` come from 2x2 quads; the resolve uses exact one-pixel differences). The
+    Triangles debug view (11) colors each triangle.
+  - *Cost*: on `--stress 64` (big triangles, one cheap material) the visibility passes cost the
+    same as the depth prepasses (~0.14 ms), and the resolve costs about the same as the forward
+    main pass (~1.0 vs 0.8-1.0 ms; clocks vary from run to run). So nothing is gained yet. The
+    payoff comes with dense geometry: tiny triangles make the forward pass shade 2x2 quads that
+    are mostly empty, while the resolve shades each pixel once. That is the case the cluster LOD
+    DAG and the software rasterizer are for, and both will feed this same cluster list and id format.
 - **GPU-driven drawing** (Phase 5). The CPU writes one `gpu::Draw` per primitive instance (transforms,
   this frame's and last frame's, buffer addresses, world bounding sphere, bin) and does no culling.
   - *Culling* (`cull.slang`) tests every draw against every view (camera, each cascade) and appends

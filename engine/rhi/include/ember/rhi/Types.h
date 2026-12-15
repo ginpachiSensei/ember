@@ -69,6 +69,7 @@ enum class Format : u8 {
     RG16Float,
     RGBA16Float,
     R32Float,
+    R32Uint, // integer (e.g. the visibility buffer): shaders Load it, there is no filtering
     RG32Float,
     RGBA32Float,
     R11G11B10Float,

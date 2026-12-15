@@ -4,6 +4,8 @@
 // a glow around the sun and a dark ground. Not physically exact, but it gives image-based
 // lighting a believable, sun-consistent environment without an HDR file.
 
+#include "core/Common.slang"
+
 float3 proceduralSky(float3 dir, float3 sunDir)
 {
     float sunHeight = sunDir.y;
@@ -35,4 +37,19 @@ float3 sunDisk(float3 dir, float3 sunDir, float3 sunRadiance)
     float cosAngle = dot(dir, sunDir);
     float edge = smoothstep(0.99990, 0.99996, cosAngle); // ~0.5 degree radius
     return sunRadiance * edge * 40.0;
+}
+
+// What the camera sees through a pixel that no geometry covers (ndc: y up).
+// Drawn by the sky pass (forward) or the material resolve (visibility buffer).
+float3 backgroundColor(FrameData frame, float2 ndc)
+{
+    // Un-project a point on the near plane (depth 1 in reverse-Z) to get the view ray.
+    float4 nearPoint = mul(frame.invViewProj, float4(ndc, 1.0, 1.0));
+    float3 dir = normalize(nearPoint.xyz / nearPoint.w - frame.cameraPosition);
+
+    float3 color = sampleCube(frame.skyMap, frame.clampSampler, dir, 0).rgb * frame.skyIntensity;
+    if (frame.proceduralSky != 0) {
+        color += sunDisk(dir, normalize(frame.sunDirection), frame.sunColor * frame.sunIntensity);
+    }
+    return color;
 }

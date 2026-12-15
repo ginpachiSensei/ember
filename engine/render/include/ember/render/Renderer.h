@@ -80,6 +80,7 @@ enum class DebugView : u32 {
     AmbientOcclusion,
     LightComplexity, // lights per cluster
     Meshlets,        // a color per meshlet (mesh shaders) or per draw (indirect draws)
+    Triangles,       // a color per triangle (visibility buffer; forward shows meshlets)
 };
 
 struct RenderSettings {
@@ -115,6 +116,9 @@ struct RenderSettings {
     bool frustumCulling = true;   // skip draws (and meshlets) outside the view
     bool occlusionCulling = true; // two-pass Hi-Z: skip what's hidden behind last frame's visible set
     bool meshletCulling = true;   // mesh shaders: also cull each meshlet (frustum, back-facing, occluded)
+    // Visibility buffer (needs mesh shaders): one geometry pass writes depth + a triangle id per
+    // pixel, then a compute pass shades each pixel once. Off: depth prepass + forward main pass.
+    bool visibilityBuffer = true;
 
     // Light culling, shadow culling and SSAO run on the compute queue, overlapping graphics work.
     // Off: they run on the graphics queue, which makes per-pass GPU times add up (no overlap).
@@ -129,6 +133,8 @@ struct RenderStats {
     u32 lights = 0;
     u32 environmentBakes = 0; // image-based lighting bakes since start (async compute)
     bool meshShaders = false; // which path drew the frame
+    bool visibilityBuffer = false;
+    u32 clusterCapacity = 0;  // visibility buffer: room in the visible cluster list (every meshlet of every draw)
 
     // GPU culling results, read back from the GPU (so a couple of frames old). Camera only.
     u32 drawsEarly = 0;          // drawn in the first pass (visible last frame)

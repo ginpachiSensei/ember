@@ -23,6 +23,7 @@ static const uint CULL_STATS = 4;            // count into CullStats (camera)
 static const uint CULL_WRITE_VISIBILITY = 8; // CULL_MODE_ALL: keep the visibility history up to date
 static const uint CULL_OCCLUSION = 16;       // CULL_MODE_LATE: test against Hi-Z
 static const uint CULL_CLEAR_STATS = 32;     // csClearLists: zero the stats (first pass of the frame)
+static const uint CULL_CLEAR_CLUSTERS = 64;  // csClearLists: empty the visible cluster list (first pass)
 
 struct CullPush {
     Draw* draws;
@@ -31,12 +32,15 @@ struct CullPush {
     uint* args;       // per list: x, y, z, requested
     uint* items;
     CullStats* stats;
+    uint* clusters;   // the visible cluster list (CULL_CLEAR_CLUSTERS)
     uint drawCount;
     uint firstView;   // view = firstView + SV_GroupID.y
     uint mode;        // CULL_MODE_*
     uint flags;       // CULL_*
     uint capacity;    // items per list
     uint bins;        // lists per view: CAMERA_BINS or SHADOW_BINS
+    uint clusterCapacity;
+    uint pad;
 };
 
 [[vk::push_constant]] CullPush pc;
@@ -56,6 +60,10 @@ void csClearLists(uint3 id : SV_DispatchThreadID)
     }
     if (id.x == 0 && (pc.flags & CULL_CLEAR_STATS) != 0) {
         *pc.stats = (CullStats)0;
+    }
+    if (id.x == 0 && (pc.flags & CULL_CLEAR_CLUSTERS) != 0) {
+        pc.clusters[0] = 0;                  // count
+        pc.clusters[1] = pc.clusterCapacity; // the task shaders stop appending here
     }
 }
 
