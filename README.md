@@ -53,7 +53,8 @@ Shaders in `shaders/` recompile when you save them while the sandbox runs, and a
 re-cook and reload the same way. The Scene panel shows the entity hierarchy (drag to reparent), the
 Inspector edits any component, and Save/Load write `content/scenes/sandbox.scene.json`.
 
-Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>`,
+Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>` (also used by
+captures, which otherwise use the built-in scene),
 `--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views),
 `--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`.
 
