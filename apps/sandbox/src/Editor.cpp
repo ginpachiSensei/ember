@@ -416,6 +416,11 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         ImGui::Text("Draws: %u", stats.draws);
         ImGui::TextDisabled("  drawn %u early + %u late", stats.drawsEarly, stats.drawsLate);
         ImGui::TextDisabled("  culled %u frustum, %u occluded", stats.drawsFrustumCulled, stats.drawsOccluded);
+        if (stats.transparentDraws > 0) {
+            ImGui::Text("Transparent: %u of %u drawn", stats.transparentDrawn, stats.transparentDraws);
+            ImGui::SetItemTooltip("Alpha-blended draws: culled and sorted back to front on the CPU, drawn after the\n"
+                                  "opaque surfaces are shaded. They don't cast shadows.");
+        }
         if (stats.meshShaders) {
             ImGui::Text("Meshlets drawn: %u", stats.meshletsDrawn);
             ImGui::TextDisabled("  culled %u frustum, %u occluded", stats.meshletsFrustumCulled, stats.meshletsOccluded);

@@ -53,8 +53,9 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 ## Content essentials (before Phase 7)
 Everyday content a game needs, which the UE5-feature phases skip. Worth doing before GI and VSM:
 without them glass, foliage edges and characters can't render correctly.
-- [ ] Transparency: a sorted forward pass for glTF blend materials after the resolve (lit with the
-      same clustered lights and shadows), plus TAA/motion-vector handling for transparent pixels
+- [x] Transparency: a sorted forward pass for glTF blend materials after the resolve (lit with the
+      same clustered lights and shadows), plus TAA/motion-vector handling for transparent pixels;
+      blended surfaces cast dithered shadows
 - [ ] Skinning: glTF skins and joints in the cooker, GPU skinning (compute, before culling) feeding
       the visibility buffer and shadows, with last frame's pose for motion vectors
 
