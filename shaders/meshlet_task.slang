@@ -2,7 +2,8 @@
 //
 // A culling pass (cull.slang) has already turned each visible Draw into task items of up to 32
 // meshlets each. One task workgroup = one item: each of its 32 threads tests one meshlet
-// (frustum, normal cone, Hi-Z occlusion) and the survivors go to the mesh shaders (meshlet.slang,
+// (with DRAW_LOD: is it in the camera's cut through the LOD DAG; then frustum, normal cone, Hi-Z
+// occlusion) and the survivors go to the mesh shaders (meshlet.slang,
 // meshlet_depth.slang, meshlet_vis.slang), one mesh workgroup per meshlet. For the visibility pass
 // the survivors are also appended to the visible cluster list, which the visibility buffer's
 // pixels point into. One entry point per file: see core/Meshlet.slang.
@@ -34,10 +35,13 @@ void tsMain(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     uint index = item.firstMeshlet + lane;
-    if (index < draw.meshletCount) {
+    bool lod = (pc.flags & DRAW_LOD) != 0;
+    if (index < (lod ? draw.lodMeshletCount : draw.meshletCount)) {
         Meshlet m = draw.meshlets[index];
-        bool visible = true;
-        if ((pc.flags & DRAW_MESHLET_CULLING) != 0) {
+        // The LOD cut is always the camera's (view 0), shadow passes included: shadows are cast by
+        // the same geometry the camera sees.
+        bool visible = !lod || lodInCut(pc.views[0], draw, draw.meshletLods[index]);
+        if (visible && (pc.flags & DRAW_MESHLET_CULLING) != 0) {
             CullView view = pc.views[pc.view];
             float3 center = mul(draw.model, float4(m.center, 1.0)).xyz;
             float radius = m.radius * draw.maxScale;

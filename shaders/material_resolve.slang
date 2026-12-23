@@ -132,6 +132,7 @@ void csResolve(uint3 id : SV_DispatchThreadID)
     p.pixel = pixel;
     p.cluster = cluster.drawIndex * 4096 + cluster.meshletIndex; // same ids as forward's meshlet view
     p.triangle = p.cluster * 128 + triangle;
+    p.lodLevel = draw.meshletLods[cluster.meshletIndex].level;
 
     // 4. Shade.
     Material material = draw.materials[draw.materialIndex];

@@ -28,7 +28,7 @@ namespace fs = std::filesystem;
 namespace {
 
 // Bump when the cooked output changes, so everything re-cooks once.
-constexpr u32 kCookerVersion = 2; // 2: meshlets
+constexpr u32 kCookerVersion = 3; // 2: meshlets, 3: cluster LOD DAG
 
 struct Task {
     fs::path source;      // absolute
@@ -38,6 +38,27 @@ struct Task {
     bool cooked = false;
     bool failed = false;
 };
+
+// Triangles per level of the cluster LOD DAG, summed over the model's primitives, e.g.
+// "14556 > 7290 > 3700 > 1960": how far simplification got before it stalled.
+void logLodSummary(const std::string& name, const Model& model)
+{
+    std::vector<u64> triangles;
+    u32 levels = 0;
+    for (usize i = 0; i < model.meshlets.size(); ++i) {
+        const u32 level = model.meshletLods[i].level;
+        if (level >= triangles.size()) {
+            triangles.resize(level + 1, 0);
+        }
+        triangles[level] += model.meshlets[i].triangleCount;
+        levels = std::max(levels, level + 1);
+    }
+    std::string summary;
+    for (u64 count : triangles) {
+        summary += (summary.empty() ? "" : " > ") + std::to_string(count);
+    }
+    EMBER_LOG_INFO("LOD DAG     {}: {} meshlets, {} levels, triangles {}", name, model.meshlets.size(), levels, summary);
+}
 
 bool cook(const Task& task, const fs::path& outDir)
 {
@@ -49,6 +70,7 @@ bool cook(const Task& task, const fs::path& outDir)
         }
         generateMipChains(*model);
         buildMeshlets(*model);
+        logLodSummary(task.relative, *model);
         return writeCookedModel(output, *model);
     }
     if (task.meta.type == AssetType::Environment) {

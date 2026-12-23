@@ -61,14 +61,15 @@ TEST_CASE("Meshlets cover exactly the primitive's triangles, with the winding ke
     for (const Primitive& prim : model.primitives) {
         CHECK(prim.firstMeshlet == expectedFirst);
         CHECK(prim.meshletCount > 0);
-        expectedFirst += prim.meshletCount;
+        CHECK(prim.lodMeshletCount >= prim.meshletCount);
+        expectedFirst += prim.lodMeshletCount; // level 0, then the coarser LOD levels
 
         std::vector<Triangle> original;
         for (u32 i = 0; i < prim.indexCount; i += 3) {
             const u32* idx = &model.indices[prim.firstIndex + i];
             original.push_back(canonical({idx[0] + prim.firstVertex, idx[1] + prim.firstVertex, idx[2] + prim.firstVertex}));
         }
-        std::vector<Triangle> fromMeshlets;
+        std::vector<Triangle> fromMeshlets; // level 0 only: the full-detail mesh
         for (u32 mi = 0; mi < prim.meshletCount; ++mi) {
             const Meshlet& m = model.meshlets[prim.firstMeshlet + mi];
             for (u32 t = 0; t < m.triangleCount; ++t) {

@@ -24,6 +24,7 @@ static const uint CULL_WRITE_VISIBILITY = 8; // CULL_MODE_ALL: keep the visibili
 static const uint CULL_OCCLUSION = 16;       // CULL_MODE_LATE: test against Hi-Z
 static const uint CULL_CLEAR_STATS = 32;     // csClearLists: zero the stats (first pass of the frame)
 static const uint CULL_CLEAR_CLUSTERS = 64;  // csClearLists: empty the visible cluster list (first pass)
+static const uint CULL_LOD = 128;            // task items cover every LOD level (the task shader picks the cut)
 
 struct CullPush {
     Draw* draws;
@@ -81,7 +82,8 @@ uint allocate(uint list, uint count)
 void emit(Draw draw, uint drawIndex, uint list)
 {
     if ((pc.flags & CULL_MESH_TASKS) != 0) {
-        uint count = (draw.meshletCount + TASK_GROUP_SIZE - 1) / TASK_GROUP_SIZE;
+        uint meshlets = (pc.flags & CULL_LOD) != 0 ? draw.lodMeshletCount : draw.meshletCount;
+        uint count = (meshlets + TASK_GROUP_SIZE - 1) / TASK_GROUP_SIZE;
         uint first = allocate(list, count);
         TaskItem* items = (TaskItem*)pc.items + list * pc.capacity;
         for (uint i = 0; i < count && first + i < pc.capacity; ++i) {
