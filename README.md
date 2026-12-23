@@ -52,10 +52,13 @@ scroll = speed). F12 saves a screenshot to `screenshots/`. Esc quits.
 Shaders in `shaders/` recompile when you save them while the sandbox runs, and assets in `content/`
 re-cook and reload the same way. The Scene panel shows the entity hierarchy (drag to reparent), the
 Inspector edits any component, and Save/Load write `content/scenes/sandbox.scene.json`.
+**Import model...** in the Scene panel (or dropping .glb/.gltf files on the window) copies the
+model into `content/models/`, cooks it in the background and places it in front of the camera,
+scaled to a sensible size if it's tiny or huge.
 
 Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>`,
 `--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views),
-`--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`.
+`--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable).
 
 Benchmarking GPU-driven rendering: `--stress 64` replaces the scene with a 64 x 64 block city
 (~9.9k draws; the Scene panel's Stress button loads a 48 x 48 one). `--gpu-times` logs each render

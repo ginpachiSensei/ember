@@ -35,6 +35,10 @@ public:
     void setEnvironment(const Guid& environment);
     const Guid& environment() const { return m_environment; }
 
+    // Bounds of a model the scene uses, in its own space (before any entity transform), once it is
+    // on the GPU. False while it is still loading or uploading, or if no entity uses it.
+    bool modelBounds(const render::Renderer& renderer, const Guid& model, vec3& outMin, vec3& outMax) const;
+
 private:
     friend class Engine; // drives the world: one sync + extract per frame
 

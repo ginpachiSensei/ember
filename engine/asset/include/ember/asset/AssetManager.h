@@ -11,6 +11,10 @@
 //
 // Hot reload (development): update() notices edited source files, runs the cooker on them and
 // reloads the result.
+//
+// Import (development): importFile() copies a model from anywhere on disk into the content
+// directory and cooks it on a worker thread; takeImports() hands out the results (with the new
+// Guid) on the main thread.
 
 #include "ember/asset/AssetDatabase.h"
 #include "ember/asset/Model.h"
@@ -27,6 +31,14 @@ namespace ember::asset {
 
 enum class AssetState : u8 { Unloaded, Loading, Ready, Failed };
 const char* assetStateName(AssetState state);
+
+// What became of one importFile() call.
+struct ImportResult {
+    std::filesystem::path file; // what was imported
+    std::string source;         // its copy, relative to the content directory ("models/Duck/Duck.glb")
+    Guid guid;                  // invalid if the import failed
+    std::string error;          // why it failed
+};
 
 struct AssetManagerDesc {
     std::filesystem::path contentDir;
@@ -59,6 +71,15 @@ public:
     const Manifest& manifest() const { return m_manifest; }
     u32 loadsInFlight() const { return m_inFlight.pending.load(); }
 
+    // Copies a .glb or .gltf (with the .bin and texture files it refers to) into
+    // <content>/models/<name>/ and cooks it, on a worker thread. A file already in the content
+    // directory is cooked where it is, and a model already imported with the same contents is
+    // reused. Needs the cooker (AssetManagerDesc::cookerExe). False (and a log) if it can't start.
+    bool importFile(const std::filesystem::path& file);
+    // Imports finished since the last call, in the order they finished. Main thread.
+    std::vector<ImportResult> takeImports();
+    u32 importsInFlight() const { return m_importsInFlight.pending.load(); }
+
 private:
     struct Record {
         u32 refs = 0;
@@ -81,6 +102,8 @@ private:
     void startLoad(const Guid& guid);
     void pollSourceChanges();
     bool runCooker(const std::string& source);
+    int runCookerProcess(const std::string& source); // any thread; one cooker at a time (they share the manifest)
+    ImportResult importOnWorker(const std::filesystem::path& file);
 
     AssetManagerDesc m_desc;
     JobSystem& m_jobs;
@@ -91,6 +114,12 @@ private:
     std::mutex m_finishedMutex;
     std::vector<LoadJob*> m_finished;
     std::chrono::steady_clock::time_point m_lastPoll{};
+
+    std::mutex m_cookerMutex;
+    JobCounter m_importsInFlight;
+    std::mutex m_importsMutex;
+    std::vector<ImportResult> m_finishedImports; // cooked, waiting for update() to reload the manifest
+    std::vector<ImportResult> m_imports;         // ready for takeImports()
 };
 
 } // namespace ember::asset
