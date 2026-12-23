@@ -4,7 +4,10 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <string>
+#include <vector>
 
 struct SDL_Window;
 
@@ -25,6 +28,12 @@ enum class Key : u8 {
 };
 
 enum class MouseButton : u8 { Left, Right, Middle, Count };
+
+// A filter for the open-file dialog: a display name and extensions without dots, ';'-separated.
+struct FileFilter {
+    std::string name;    // "glTF models"
+    std::string pattern; // "glb;gltf"
+};
 
 // OS window handles, so the RHI can create a surface without knowing about SDL.
 struct NativeWindowHandle {
@@ -68,6 +77,13 @@ public:
     // Hides the cursor and reports unbounded relative motion (for mouse-look).
     void setRelativeMouseMode(bool enabled);
 
+    // Shows the OS "open file" dialog and returns at once; what the user picks arrives through
+    // takeOpenedFiles() a few frames later (nothing, if they cancel).
+    void showOpenFileDialog(std::span<const FileFilter> filters, bool allowMany = true);
+    // Files the user handed to the app since the last call: dropped on the window or picked in
+    // the open-file dialog. UTF-8 paths.
+    std::vector<std::string> takeOpenedFiles();
+
     // Content scale of the monitor the window is on (1.0 = 100%, 1.5 = 150%).
     f32 displayScale() const;
 
@@ -94,6 +110,19 @@ private:
     f32 m_mouseDeltaX = 0.0f;
     f32 m_mouseDeltaY = 0.0f;
     f32 m_scroll = 0.0f;
+
+    // The dialog's callback may run on another thread, hence the lock.
+    std::mutex m_openedMutex;
+    std::vector<std::string> m_openedFiles;
+    // SDL reads the filters until the dialog closes, so they live here. DialogFilter has
+    // SDL_DialogFileFilter's layout (checked in Window.cpp), which keeps SDL out of this header.
+    struct DialogFilter {
+        const char* name;
+        const char* pattern;
+    };
+    std::vector<FileFilter> m_dialogFilters;
+    std::vector<DialogFilter> m_dialogFilterPointers;
+    bool m_dialogOpen = false;
 };
 
 } // namespace ember::platform

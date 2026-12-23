@@ -7,6 +7,7 @@
 #include <stb_image.h>
 #include <stb_image_write.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -201,6 +202,44 @@ void addNodeInstances(const cgltf_node& node, const cgltf_data& data, Model& mod
 }
 
 } // namespace
+
+std::optional<std::vector<std::filesystem::path>> gltfExternalFiles(const std::filesystem::path& path)
+{
+    const std::string pathString = path.string();
+    cgltf_options options{};
+    cgltf_data* data = nullptr;
+    if (cgltf_parse_file(&options, pathString.c_str(), &data) != cgltf_result_success) {
+        EMBER_LOG_ERROR("Failed to parse glTF '{}'", pathString);
+        return std::nullopt;
+    }
+    std::vector<std::filesystem::path> files;
+    auto add = [&](const char* rawUri) {
+        if (!rawUri || std::strncmp(rawUri, "data:", 5) == 0) {
+            return; // embedded
+        }
+        std::string uri = rawUri;
+        cgltf_decode_uri(uri.data()); // e.g. "%20" -> " "
+        uri.resize(std::strlen(uri.c_str()));
+        const std::filesystem::path file(std::u8string(uri.begin(), uri.end()));
+        // Only files next to the model or below it: a copy elsewhere couldn't keep the same relative path.
+        const std::filesystem::path normal = file.lexically_normal();
+        if (normal.is_absolute() || normal.has_root_name() || normal.empty() || *normal.begin() == "..") {
+            EMBER_LOG_WARN("glTF '{}' refers to '{}', outside its folder; it won't be copied", pathString, uri);
+            return;
+        }
+        if (std::find(files.begin(), files.end(), normal) == files.end()) {
+            files.push_back(normal);
+        }
+    };
+    for (cgltf_size i = 0; i < data->buffers_count; ++i) {
+        add(data->buffers[i].uri);
+    }
+    for (cgltf_size i = 0; i < data->images_count; ++i) {
+        add(data->images[i].uri);
+    }
+    cgltf_free(data);
+    return files;
+}
 
 std::optional<Model> loadGltf(const std::filesystem::path& path)
 {

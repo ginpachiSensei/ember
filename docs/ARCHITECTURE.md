@@ -264,6 +264,10 @@ content/ (glb/gltf/hdr + .meta Guid) -> ember_cooker -> build/cooked/<guid>.emod
 - The `ember_cook` build target runs the cooker on every build; it's incremental, so it's quick.
 - Hot reload: the AssetManager watches the sources of loaded assets, runs the cooker on a changed one
   and reloads it. The game sees a new `version()` and re-uploads.
+- Import: `AssetManager::importFile` copies an outside .glb/.gltf (plus a .gltf's buffers and
+  images) into `content/models/<name>/`, reusing a folder that already holds the same file, and runs
+  the cooker for that one file on a worker. `takeImports()` hands back the Guid (or an error) on the
+  main thread; the sandbox then spawns and places the entity (`apps/sandbox/src/Import.cpp`).
 
 ## Scene and game state
 

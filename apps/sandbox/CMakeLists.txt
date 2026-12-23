@@ -1,6 +1,7 @@
 add_executable(ember_sandbox
     src/main.cpp
     src/Editor.cpp
+    src/Import.cpp
     src/Sandbox.h
 )
 target_link_libraries(ember_sandbox PRIVATE ember::runtime)

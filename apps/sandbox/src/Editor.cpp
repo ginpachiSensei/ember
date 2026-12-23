@@ -98,6 +98,18 @@ void drawScenePanel(Sandbox& app, runtime::Engine& engine)
     if (ImGui::Button(ICON_FA_ROTATE_LEFT " Reset")) {
         app.buildDefaultScene(engine);
     }
+
+    if (ImGui::Button(ICON_FA_FILE_IMPORT "  Import model...")) {
+        app.openImportDialog(engine);
+    }
+    ImGui::SetItemTooltip("A .glb or .gltf from anywhere: copied into content/models/, cooked, and placed in\n"
+                          "front of the camera. You can also drop model files on the window.");
+    ImGui::SameLine();
+    if (const u32 cooking = engine.assets().importsInFlight(); cooking > 0) {
+        ImGui::TextDisabled("%s  Cooking %u model%s...", ICON_FA_GEARS, cooking, cooking == 1 ? "" : "s");
+    } else if (!app.importMessages.empty()) {
+        ImGui::TextDisabled("%s", app.importMessages.back().c_str());
+    }
     ImGui::SameLine();
     if (ImGui::Button(ICON_FA_CITY " Stress")) {
         app.buildStressScene(engine, 48);
@@ -259,7 +271,7 @@ void drawRenderGraph(runtime::Engine& engine)
     }
 }
 
-void drawEnginePanel(runtime::Engine& engine)
+void drawEnginePanel(Sandbox& app, runtime::Engine& engine)
 {
     // Starts collapsed, next to the main panel; expand it from its title bar.
     ImGui::SetNextWindowPos(ImVec2(432, 16), ImGuiCond_FirstUseEver);
@@ -306,6 +318,18 @@ void drawEnginePanel(runtime::Engine& engine)
     }
 
     if (ImGui::CollapsingHeader(ICON_FA_BOX_ARCHIVE "  Assets", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::Button(ICON_FA_FILE_IMPORT "  Import model...")) {
+            app.openImportDialog(engine);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("or drop .glb / .gltf files on the window");
+        if (const u32 cooking = engine.assets().importsInFlight(); cooking > 0) {
+            ImGui::Text("%s  Cooking %u model%s...", ICON_FA_GEARS, cooking, cooking == 1 ? "" : "s");
+        }
+        for (const std::string& message : app.importMessages) {
+            ImGui::TextDisabled("%s", message.c_str());
+        }
+        ImGui::Separator();
         ImGui::TextDisabled("Edit a file in content/ and it re-cooks and reloads.");
         for (const asset::ManifestEntry& entry : engine.assets().manifest().entries) {
             ImGui::PushID(entry.cooked.c_str());
@@ -514,7 +538,7 @@ void drawEditor(Sandbox& app, runtime::Engine& engine)
     drawRenderPanel(app, engine);
     drawScenePanel(app, engine);
     drawInspector(app, engine);
-    drawEnginePanel(engine);
+    drawEnginePanel(app, engine);
 }
 
 } // namespace sandbox

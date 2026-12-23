@@ -122,6 +122,10 @@ struct Model {
 // Loads a .gltf or .glb file, decoding all images. Returns nullopt (and logs why) on failure.
 std::optional<Model> loadGltf(const std::filesystem::path& path);
 
+// The separate files a glTF model needs (.bin buffers, textures), relative to its folder: what to
+// copy along with a .gltf. Empty for a self-contained .glb. Nullopt (and a log) if it can't be parsed.
+std::optional<std::vector<std::filesystem::path>> gltfExternalFiles(const std::filesystem::path& path);
+
 struct HdrImage {
     u32 width = 0;
     u32 height = 0;

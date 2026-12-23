@@ -8,6 +8,8 @@
 //   --hdr                start with the HDR sky (content/hdri/sky.hdr) instead of the procedural one
 //   --camera x,y,z,yaw,pitch   start camera (degrees)       --sun azimuth,elevation (degrees)
 //   --stress <n>         stress scene: n x n city blocks (~2.4 draws each) instead of the default scene
+//   --import <file>      import a .glb/.gltf at startup and place it in front of the camera (repeatable),
+//                        like dropping it on the window or the Assets panel's "Import model..." button
 
 #include "Sandbox.h"
 
@@ -53,6 +55,9 @@ Options parseOptions(const std::vector<std::string>& args)
             options.sun = parseFloats<2>(args[++i]);
         } else if (arg == "--stress" && hasValue) {
             options.stressGrid = static_cast<u32>(std::stoul(args[++i]));
+        } else if (arg == "--import" && hasValue) {
+            const std::string& file = args[++i];
+            options.imports.emplace_back(std::u8string(file.begin(), file.end()));
         } else {
             EMBER_LOG_WARN("Unknown argument '{}'", arg);
         }
@@ -322,6 +327,9 @@ bool Sandbox::onInit(runtime::Engine& engine)
         camera.yaw = glm::radians(c[3]);
         camera.pitch = glm::radians(c[4]);
     }
+    for (const fs::path& file : options.imports) {
+        importFile(engine, file);
+    }
     return true;
 }
 
@@ -329,6 +337,7 @@ void Sandbox::onUpdate(runtime::Engine& engine, f32 dt)
 {
     fly.update(engine.world().camera(), engine.window(), dt);
     spinSystem(engine.world().scene(), dt);
+    updateImports(engine);
 }
 
 void Sandbox::onImGui(runtime::Engine& engine)
