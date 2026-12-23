@@ -45,7 +45,8 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 
 ## Phase 6: Virtualized geometry (Nanite core)
 - [x] Visibility buffer + material resolve (mesh shader path; forward stays as the fallback)
-- [ ] Cluster LOD DAG (simplify + METIS grouping)
+- [x] Cluster LOD DAG (meshoptimizer partitioning + simplification, GPU cut in the task shader)
+      ([design](design/cluster-lod.md))
 - [ ] Compute software rasterizer for tiny triangles
 - [ ] Cluster page streaming
 

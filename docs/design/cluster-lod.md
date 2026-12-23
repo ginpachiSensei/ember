@@ -1,6 +1,19 @@
 # Design: the cluster LOD DAG
 
-Status: **proposal**, 2026-12-15 (Phase 6, step 2). Builds on the visibility buffer (step 1).
+Status: **implemented** 2026-12-23 (Phase 6, step 2). Written 2026-12-15 as the proposal below.
+Where the code differs:
+
+- Simplification uses `meshopt_SimplifyPermissive` (collapses may cross UV seams). Without it the
+  Damaged Helmet's DAG stalled at ~1.3k of its 15.5k triangles; with it, it halves down to 29.
+- Normal and UV weights are 0.3 x the primitive's radius, not small: they count in the error, and at
+  0.02 the helmet's visor reflection turned streaky at 30 m while the geometric error was < 1 px.
+- A group that can't be simplified hands its meshlets to the next level, where they are grouped
+  with other neighbors, instead of becoming roots at once.
+- The self and parent tests run through one loop body in the shader (`precise` alone didn't cover
+  every operation), so the two sides of a decision compute with the same instructions.
+- No "skipped by LOD" counter: the triangle count shows the effect. Captures log a stats line.
+- The procedural UV sphere's seam and poles were a few ulps apart, which made the mesh open there;
+  it now lands on exact positions.
 
 ## Problem
 
