@@ -1239,6 +1239,15 @@ void Renderer::Impl::writeCapture()
         if (s.softwareRaster) {
             EMBER_LOG_INFO("Software raster: {} meshlets, {} triangles", s.swMeshlets, s.swTriangles);
         }
+        if (s.streamedModels > 0) {
+            constexpr f64 kMiB = 1024.0 * 1024.0;
+            EMBER_LOG_INFO("Streaming: {} models, {} of {} groups resident ({} loading), pool {:.1f} of {:.1f} MiB "
+                           "(pages {:.1f} MiB), {:.1f} MiB loaded, {} evictions, {} requests",
+                           s.streamedModels, s.residentGroups, s.streamedGroups, s.loadingGroups,
+                           static_cast<f64>(s.streamingPoolUsed) / kMiB, static_cast<f64>(s.streamingPoolBytes) / kMiB,
+                           static_cast<f64>(s.streamingPageBytes) / kMiB, static_cast<f64>(s.streamingLoadedBytes) / kMiB,
+                           s.streamingEvictions, s.streamingRequests);
+        }
     }
     capturePending = false;
     capturePath.clear();
@@ -1321,7 +1330,8 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
                         !model.rig.skinned() && !blendedMaterials && hasPages;
     if (gpuModel.streamed) {
         if (!r.streamer) {
-            r.streamer = std::make_unique<ClusterStreamer>(device, u64(std::max(r.settings.streamingPoolMb, 16u)) << 20);
+            const u64 poolBytes = static_cast<u64>(std::max(r.settings.streamingPoolMb, 0.0625f) * 1048576.0);
+            r.streamer = std::make_unique<ClusterStreamer>(device, poolBytes);
         }
         gpuModel.firstGroup = r.streamer->addModel(*meshletSource);
         gpuModel.streamed = gpuModel.firstGroup != ClusterStreamer::kNotResident;
@@ -1601,6 +1611,9 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         r.stats.streamingPoolBytes = s.poolBytes;
         r.stats.streamingPoolUsed = s.poolUsed;
         r.stats.streamingPageBytes = s.pageBytes;
+        r.stats.streamingRequests = s.requests;
+        r.stats.streamingLoadedBytes = s.loadedBytes;
+        r.stats.streamingEvictions = s.evictions;
     }
     const DrawListInfo drawInfo = r.buildDrawList(scene);
     const u32 drawCount = drawInfo.count;
@@ -1875,6 +1888,30 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     // the same depth, plus a triangle id per pixel. Nothing else rasterizes the camera view.
     const RGBuffer visibility = graph.importBuffer("Draw visibility", r.visibilityBuffer(drawCount));
     const RGBuffer cullStats = graph.createBuffer("Cull stats", sizeof(gpu::CullStats));
+    // Cluster streaming: the camera passes' task shaders list the groups their cut draws or wants
+    // (ClusterStreaming.h). Emptied here, read back at the end of the frame.
+    const bool streamRequests = meshShaders && r.streamer != nullptr;
+    const RGBuffer streamList =
+        streamRequests ? graph.importBuffer("Cluster stream requests", r.streamer->requestBuffer()) : RGBuffer{};
+    const RGBuffer streamFrames =
+        streamRequests ? graph.importBuffer("Cluster stream request frames", r.streamer->frameWordBuffer()) : RGBuffer{};
+    if (streamRequests) {
+        const u64 frameWordBytes = u64(r.streamer->requestCapacity()) * sizeof(u32);
+        const bool clearFrameWords = r.streamer->clearFrameWords(); // new buffer: no frame matches 0
+        graph.addPass("Cluster stream requests reset", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.write(streamList, ResourceState::TransferDst);
+                          if (clearFrameWords) {
+                              b.write(streamFrames, ResourceState::TransferDst);
+                          }
+                      },
+                      [streamList, streamFrames, clearFrameWords, frameWordBytes](RGContext& ctx) {
+                          ctx.cmd.fillBuffer(ctx.buffer(streamList), 0, gpu::kStreamRequestHeader, 0);
+                          if (clearFrameWords) {
+                              ctx.cmd.fillBuffer(ctx.buffer(streamFrames), 0, frameWordBytes, 0);
+                          }
+                      });
+    }
     auto createLists = [&](const char* argsName, const char* itemsName, u32 count) {
         return DrawLists{graph.createBuffer(argsName, 16ull * count),
                          graph.createBuffer(itemsName, itemSize * listCapacity * count), count};
@@ -2009,14 +2046,19 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                               b.write(swList); // and to this
                               b.write(swArgs);
                           }
+                          if (streamRequests) {
+                              b.write(streamList); // and to these
+                              b.write(streamFrames);
+                          }
                           b.depthAttachment(depth, load, 0.0f);
                       },
-                      [rp, lists, meshShaders, visibilityBuffer, softwareRaster, listCapacity, drawBase, flags, cullStats,
-                       clusterList, swList, swArgs](RGContext& ctx) {
+                      [rp, lists, meshShaders, visibilityBuffer, softwareRaster, streamRequests, listCapacity, drawBase,
+                       flags, cullStats, clusterList, swList, swArgs](RGContext& ctx) {
                           gpu::DrawPush push = drawBase;
                           push.flags = flags | (meshShaders ? gpu::kDrawStats : 0u) |
                                        (visibilityBuffer ? gpu::kDrawVisibility : 0u) |
-                                       (softwareRaster ? gpu::kDrawSwRaster : 0u);
+                                       (softwareRaster ? gpu::kDrawSwRaster : 0u) |
+                                       (streamRequests ? gpu::kDrawStreamRequests : 0u);
                           push.stats = meshShaders ? ctx.address(cullStats) : 0;
                           push.clusters = visibilityBuffer ? ctx.address(clusterList) : 0;
                           push.swList = softwareRaster ? ctx.address(swList) : 0;
@@ -2562,6 +2604,20 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       ctx.cmd.copyBuffer(ctx.buffer(cullStats), 0, ctx.buffer(statsReadback), 0, sizeof(gpu::CullStats));
                   });
     r.statsWritten[slot] = true;
+    if (streamRequests) {
+        const RGBuffer streamReadback =
+            graph.importBuffer("Cluster stream requests (readback)", r.streamer->readbackBuffer());
+        const u64 listBytes = gpu::kStreamRequestHeader + u64(r.streamer->requestCapacity()) * sizeof(u32);
+        graph.addPass("Cluster stream requests readback", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(streamList, ResourceState::TransferSrc);
+                          b.write(streamReadback, ResourceState::TransferDst);
+                      },
+                      [streamList, streamReadback, listBytes](RGContext& ctx) {
+                          ctx.cmd.copyBuffer(ctx.buffer(streamList), 0, ctx.buffer(streamReadback), 0, listBytes);
+                      });
+        r.streamer->requestsRecorded();
+    }
 
     graph.compile();
 
@@ -2619,6 +2675,12 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     frame.clusterBias = -static_cast<f32>(kClusterGrid.z) * std::log(nearPlane) / logDepthRange;
     frame.clusterGrid = kClusterGrid;
     frame.clusterFar = kClusterFar;
+    if (streamRequests) {
+        frame.streamRequests = device.deviceAddress(r.streamer->requestBuffer());
+        frame.streamFrames = device.deviceAddress(r.streamer->frameWordBuffer());
+        frame.streamCapacity = r.streamer->requestCapacity();
+        frame.streamFrame = r.streamer->streamFrame();
+    }
     std::memcpy(device.mappedData(frameBuffer), &frame, sizeof(frame));
 
     graph.execute(cmd);

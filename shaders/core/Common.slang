@@ -108,6 +108,13 @@ struct FrameData {
     float clusterBias;
     uint3 clusterGrid;
     float clusterFar;
+
+    uint* streamRequests; // cluster streaming: this frame's request list (STREAM_REQUEST_HEADER, then ids)
+    uint* streamFrames;   // per global DAG group: the last streamFrame it was requested in
+    uint streamCapacity;  // entries the request list holds
+    uint streamFrame;     // never 0, so cleared words never match
+    uint pad1;
+    uint pad2;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -250,6 +257,7 @@ static const uint DRAW_MESHLET_CULLING = 4; // task shader: cull meshlets at all
 static const uint DRAW_VISIBILITY = 8;     // task shader: append the meshlets it keeps to the visible cluster list
 static const uint DRAW_LOD = 16;           // task shader: consider every LOD level, keep the meshlets in the camera's cut
 static const uint DRAW_SW_RASTER = 32;     // task shader: small-triangle meshlets go to the software raster list
+static const uint DRAW_STREAM_REQUESTS = 64; // task shader: report the streamed groups the cut uses or wants
 
 // The software raster list: SW_LIST_HEADER uints (count, 3 unused), then for each meshlet its slot
 // in the visible cluster list. sw_raster.slang rasterizes and empties it after each visibility pass.
@@ -396,14 +404,40 @@ bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
 // finer group that would replace it is missing. The loader keeps the resident set closed (a group
 // only with the groups of the meshlets made from it), so this never leaves holes or overlaps
 // (tested on the CPU in ClusterLodTests.cpp). Without LOD (useLod false), only full detail is
-// acceptable: the finest resident level is drawn.
-bool streamedInCut(CullView camera, Draw draw, MeshletLod lod, bool useLod)
+// acceptable: the finest resident level is drawn. `wantsFiner`: drawn only because the finer group
+// is missing (the loader should bring it in).
+bool streamedInCut(CullView camera, Draw draw, MeshletLod lod, bool useLod, out bool wantsFiner)
 {
+    wantsFiner = false;
     bool2 acceptable = useLod ? lodAcceptablePair(camera, draw, lod) : bool2(lod.error <= 0.0, lod.parentError <= 0.0);
     if (draw.groupResidency[lod.group] == NOT_RESIDENT || acceptable.y) {
         return false;
     }
-    return lod.selfGroup == NO_LOD_GROUP || acceptable.x || draw.groupResidency[lod.selfGroup] == NOT_RESIDENT;
+    if (lod.selfGroup == NO_LOD_GROUP || acceptable.x) {
+        return true;
+    }
+    wantsFiner = draw.groupResidency[lod.selfGroup] == NOT_RESIDENT;
+    return wantsFiner;
+}
+
+// Cluster streaming requests (ClusterStreaming.h): a list of global group ids, each at most once a
+// frame. A group in the list is either drawn (resident: it was used) or wanted (not resident).
+static const uint STREAM_REQUEST_HEADER = 4; // uints before the ids: count, 3 unused
+
+void streamRequest(FrameData* frame, uint group)
+{
+    if (frame.streamFrames[group] == frame.streamFrame) {
+        return; // the common case, without an atomic
+    }
+    uint previous;
+    InterlockedExchange(frame.streamFrames[group], frame.streamFrame, previous);
+    if (previous != frame.streamFrame) {
+        uint slot;
+        InterlockedAdd(frame.streamRequests[0], 1, slot);
+        if (slot < frame.streamCapacity) {
+            frame.streamRequests[STREAM_REQUEST_HEADER + slot] = group;
+        }
+    }
 }
 
 // Bounding sphere vs. the view's planes.

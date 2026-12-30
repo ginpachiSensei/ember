@@ -492,6 +492,19 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         if (stats.visibilityBuffer) {
             ImGui::TextDisabled("Cluster list: room for %u", stats.clusterCapacity);
         }
+        if (stats.streamedModels > 0) {
+            constexpr f32 kMiB = 1024.0f * 1024.0f;
+            ImGui::Text("Streaming: %u of %u groups resident", stats.residentGroups, stats.streamedGroups);
+            ImGui::SetItemTooltip("Cluster page streaming: streamed models keep only the LOD DAG groups their cuts\n"
+                                  "use in the page pool; finer ones load when the camera wants them, and groups\n"
+                                  "unused for a while are evicted when the pool is full.");
+            ImGui::TextDisabled("  pool %.1f of %.1f MiB (all pages %.1f MiB)", static_cast<f32>(stats.streamingPoolUsed) / kMiB,
+                                static_cast<f32>(stats.streamingPoolBytes) / kMiB,
+                                static_cast<f32>(stats.streamingPageBytes) / kMiB);
+            ImGui::TextDisabled("  %u loading, %u requests, %.1f MiB loaded, %llu evicted", stats.loadingGroups,
+                                stats.streamingRequests, static_cast<f32>(stats.streamingLoadedBytes) / kMiB,
+                                static_cast<unsigned long long>(stats.streamingEvictions));
+        }
         ImGui::TextDisabled(stats.visibilityBuffer ? "Counts: the camera's visibility passes."
                                                    : "Counts: the camera's depth prepass.");
     }

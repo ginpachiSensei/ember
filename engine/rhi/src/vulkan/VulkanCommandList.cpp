@@ -362,6 +362,13 @@ void CommandList::copyBuffer(BufferHandle src, u64 srcOffset, BufferHandle dst, 
     vkCmdCopyBuffer(m_impl->cmd, d.buffer(src).buffer, d.buffer(dst).buffer, 1, &region);
 }
 
+void CommandList::fillBuffer(BufferHandle buffer, u64 offset, u64 size, u32 value)
+{
+    m_impl->flushBarriers();
+    Device::Impl& d = *m_impl->device;
+    vkCmdFillBuffer(m_impl->cmd, d.buffer(buffer).buffer, offset, size, value);
+}
+
 void CommandList::copyBufferToTexture(BufferHandle src, u64 srcOffset, TextureHandle dst, u32 mip, u32 layer)
 {
     m_impl->flushBarriers();

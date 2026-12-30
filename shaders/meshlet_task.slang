@@ -68,8 +68,10 @@ void tsMain(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
         Meshlet m = draw.meshlets[index]; // bounds only: no need for loadMeshlet
         // The LOD cut is always the camera's (view 0), shadow passes included: shadows are cast by
         // the same geometry the camera sees. Streamed draws also need the groups resident.
-        bool visible = streamed ? streamedInCut(pc.views[0], draw, draw.meshletLods[index], lod)
-                                : !lod || lodInCut(pc.views[0], draw, draw.meshletLods[index]);
+        MeshletLod mlod = draw.meshletLods[index];
+        bool wantsFiner = false;
+        bool visible = streamed ? streamedInCut(pc.views[0], draw, mlod, lod, wantsFiner)
+                                : !lod || lodInCut(pc.views[0], draw, mlod);
         if (visible && (pc.flags & DRAW_MESHLET_CULLING) != 0 && !skinned) {
             CullView view = pc.views[pc.view];
             float3 center = mul(draw.model, float4(m.center, 1.0)).xyz;
@@ -90,6 +92,14 @@ void tsMain(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
             if (visible && (pc.flags & DRAW_OCCLUSION) != 0 && sphereOccluded(view, center, radius)) {
                 visible = false;
                 InterlockedAdd(sOccluded, 1);
+            }
+        }
+        // Streaming: the camera passes report what the visible part of the cut uses, and the finer
+        // groups it lacks. Culled meshlets report nothing: their groups may be evicted.
+        if (visible && streamed && (pc.flags & DRAW_STREAM_REQUESTS) != 0) {
+            streamRequest(pc.frame, draw.firstGroup + mlod.group);
+            if (wantsFiner) {
+                streamRequest(pc.frame, draw.firstGroup + mlod.selfGroup);
             }
         }
         if (visible) {

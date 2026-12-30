@@ -27,6 +27,7 @@ struct Options {
     std::optional<std::array<f32, 2>> sun;
     u32 stressGrid = 0; // > 0: build the stress scene (n x n city blocks) instead of the default one
     std::vector<fs::path> imports; // --import: models to import at startup, as if dropped on the window
+    f32 orbitSeconds = 0.0f; // > 0: the camera circles the origin, a turn per this many seconds
 };
 
 struct FlyCamera {
@@ -71,6 +72,7 @@ public:
     Options options;
     scene::Entity selected = scene::kNullEntity;
     FlyCamera fly;
+    f32 orbitTime = 0.0f;
     Guid hdrSky; // content/hdri/sky.hdr, if it was cooked
 };
 

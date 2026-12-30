@@ -142,7 +142,7 @@ struct RenderSettings {
     // Cluster streaming (mesh shaders): models keep only the DAG groups their cuts use in a page pool
     // of streamingPoolMb, loading finer ones on demand. Decided when a model is uploaded.
     bool clusterStreaming = true;
-    u32 streamingPoolMb = 256;
+    f32 streamingPoolMb = 64.0f;
 
     // Light culling, shadow culling and SSAO run on the compute queue, overlapping graphics work.
     // Off: they run on the graphics queue, which makes per-pass GPU times add up (no overlap).
@@ -179,10 +179,13 @@ struct RenderStats {
     u32 streamedModels = 0;
     u32 streamedGroups = 0;   // DAG groups of the streamed models
     u32 residentGroups = 0;
-    u32 loadingGroups = 0;    // pages being copied in
+    u32 loadingGroups = 0;    // pages being read or copied in
     u64 streamingPoolBytes = 0;
     u64 streamingPoolUsed = 0;
     u64 streamingPageBytes = 0; // every page of the streamed models
+    u32 streamingRequests = 0;  // groups the cuts drew or wanted (a few frames ago)
+    u64 streamingLoadedBytes = 0; // since startup
+    u64 streamingEvictions = 0;   // since startup
 
     // Alpha-blended draws: culled and sorted on the CPU, this frame.
     u32 transparentDraws = 0; // in the scene

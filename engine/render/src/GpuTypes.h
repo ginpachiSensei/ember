@@ -105,8 +105,15 @@ struct FrameData {
     f32 clusterBias;
     uvec3 clusterGrid;
     f32 clusterFar;
+
+    u64 streamRequests; // cluster streaming: this frame's request list (kStreamRequestHeader, then ids)
+    u64 streamFrames;   // per global DAG group: the last streamFrame it was requested in
+    u32 streamCapacity; // entries the request list holds
+    u32 streamFrame;    // never 0, so cleared words never match
+    u32 pad1;
+    u32 pad2;
 };
-static_assert(sizeof(FrameData) == 928); // 11 matrices + 14 rows of 16 bytes
+static_assert(sizeof(FrameData) == 960); // 11 matrices + 16 rows of 16 bytes
 
 // --- GPU-driven rendering ------------------------------------------------------------------------
 
@@ -210,6 +217,7 @@ inline constexpr u32 kDrawMeshletCulling = 4;
 inline constexpr u32 kDrawVisibility = 8;
 inline constexpr u32 kDrawLod = 16;
 inline constexpr u32 kDrawSwRaster = 32;
+inline constexpr u32 kDrawStreamRequests = 64;
 inline constexpr u32 kSwListHeader = 16; // bytes before the slots: count, 3 unused
 inline constexpr u32 kSwRasterMaxGroups = 1024; // SW_RASTER_MAX_GROUPS
 inline constexpr u32 kNoCascade = 0xffffffffu;
@@ -238,6 +246,7 @@ struct VisibleCluster {
 };
 
 inline constexpr u32 kClusterListHeader = 16; // bytes before the entries: count, capacity, 2 unused
+inline constexpr u32 kStreamRequestHeader = 16; // bytes before the group ids: count, 3 unused
 inline constexpr u32 kVisTriangleBits = 7;
 // Slots that fit beside the triangle bits; pixel value 0 means "empty", hence the - 1.
 inline constexpr u32 kMaxVisibleClusters = (1u << (32 - kVisTriangleBits)) - 1;
