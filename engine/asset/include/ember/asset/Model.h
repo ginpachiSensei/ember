@@ -77,6 +77,8 @@ struct Primitive {
     u32 lodMeshletCount = 0; // every level, level 0 first (== meshletCount when there is no DAG)
     u32 lodLevels = 0;       // levels in the DAG (1 = full detail only)
     u32 vertexCount = 0;     // vertices [firstVertex, firstVertex + vertexCount) belong to it
+    u32 firstGroup = 0;      // its DAG groups in Model::lodGroups (MeshletLod::group is relative to it)
+    u32 groupCount = 0;      // the last one is the root group
 };
 
 // Meshlets: small clusters of a primitive's triangles, the unit that GPU culling and mesh shaders
@@ -113,11 +115,33 @@ struct MeshletLod {
     f32 error;       // self group's simplification error (0 at level 0)
     f32 parentError; // kLodRootError at the roots: nothing coarser replaces them
     u32 level;       // 0 = full detail
+    u32 group;       // the group it is a member of (its parent pair's; roots: the root group)
+    u32 selfGroup;   // the group it was simplified from (its self pair's); kNoLodGroup at level 0
     u32 pad;
 };
-static_assert(sizeof(MeshletLod) == 48);
+static_assert(sizeof(MeshletLod) == 56);
 
 inline constexpr f32 kLodRootError = 3.402823466e38f; // FLT_MAX
+inline constexpr u32 kNoLodGroup = ~0u;
+
+// A group of the cluster LOD DAG: the meshlets simplified together into the next level. It is the
+// unit of streaming (docs/design/cluster-streaming.md): its page holds what drawing its members
+// needs, and it is only resident if its dependencies (the groups of the meshlets made from it) are.
+struct LodGroup {
+    u32 firstMember = 0; // its meshlets in Model::groupMembers
+    u32 memberCount = 0;
+    u32 firstDependency = 0; // in Model::groupDependencies (primitive-relative group ids)
+    u32 dependencyCount = 0;
+    u64 pageOffset = 0; // into the page data (Model::pageData, or the cooked file's page section)
+    u32 pageSize = 0;   // bytes, a multiple of kPageAlignment
+    u32 root = 0;       // 1: the primitive's root group (always resident)
+};
+static_assert(sizeof(LodGroup) == 32);
+
+// A page: each member's vertices (Vertex copies, in member order), then each member's triangle
+// bytes, padded to kPageAlignment. Pages are placed at multiples of it, so a page's offset in
+// Vertex units is its first vertex's index.
+inline constexpr u32 kPageAlignment = 32; // sizeof(Vertex)
 
 struct Mesh {
     u32 firstPrimitive = 0;
@@ -218,6 +242,15 @@ struct Model {
     AssetVector<u8> meshletTriangles; // per meshlet: 3 bytes per triangle, indices into its own vertex list
     AssetVector<MeshletLod> meshletLods; // per meshlet: its place in the cluster LOD DAG
 
+    // The DAG's groups (see LodGroup), for streaming. pageData holds the pages; a model read from a
+    // cooked file leaves it empty and reads pages from pageFile at pageFileOffset + LodGroup::pageOffset.
+    std::vector<LodGroup> lodGroups;
+    AssetVector<u32> groupMembers;      // model-global meshlet indices
+    AssetVector<u32> groupDependencies; // primitive-relative group ids
+    AssetVector<u8> pageData;
+    std::filesystem::path pageFile;
+    u64 pageFileOffset = 0;
+
     // World-space bounds over all instances.
     vec3 boundsMin() const;
     vec3 boundsMax() const;
@@ -247,6 +280,10 @@ bool writePng(const std::filesystem::path& path, u32 width, u32 height, const u8
 // and simplifying the previous level's (see MeshletLod). The cooker does this offline; models made
 // at runtime (procedural shapes) need it before upload.
 void buildMeshlets(Model& model);
+
+// Meshlet headers for streaming: like Model::meshlets, but vertexOffset counts vertices from the
+// start of the meshlet's group page and triangleOffset bytes from it (see LodGroup).
+std::vector<Meshlet> pageMeshlets(const Model& model);
 
 // --- Procedural shapes (test scenes) ---------------------------------------------------------
 u32 addMaterial(Model& model, const Material& material);

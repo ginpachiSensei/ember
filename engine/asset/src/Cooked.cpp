@@ -51,10 +51,14 @@ private:
 class Reader {
 public:
     explicit Reader(const std::filesystem::path& path)
-        : m_file(path, std::ios::binary)
+        : m_file(path, std::ios::binary | std::ios::ate)
     {
+        m_size = static_cast<u64>(m_file.tellg());
+        m_file.seekg(0);
     }
     bool ok() const { return m_file.good(); }
+    u64 position() { return static_cast<u64>(m_file.tellg()); }
+    u64 size() const { return m_size; }
 
     template <typename T>
     T value()
@@ -88,6 +92,7 @@ public:
 
 private:
     std::ifstream m_file;
+    u64 m_size = 0;
 };
 
 // Trivially copyable mirrors of the structs that hold strings.
@@ -149,6 +154,29 @@ bool rigValid(const Model& model)
         }
     }
     return model.skinVertices.empty() || model.skinVertices.size() == model.vertices.size();
+}
+
+// The DAG's group tables point inside their arrays and the meshlets, so streaming can trust them.
+bool lodGroupsValid(const Model& model)
+{
+    for (const Primitive& p : model.primitives) {
+        if (u64(p.firstGroup) + p.groupCount > model.lodGroups.size()) {
+            return false;
+        }
+    }
+    for (const LodGroup& g : model.lodGroups) {
+        if (u64(g.firstMember) + g.memberCount > model.groupMembers.size() ||
+            u64(g.firstDependency) + g.dependencyCount > model.groupDependencies.size() || g.pageSize % kPageAlignment != 0 ||
+            g.pageOffset % kPageAlignment != 0) {
+            return false;
+        }
+    }
+    for (u32 m : model.groupMembers) {
+        if (m >= model.meshlets.size()) {
+            return false;
+        }
+    }
+    return model.meshletLods.size() == model.meshlets.size();
 }
 
 } // namespace
@@ -242,6 +270,13 @@ bool writeCookedModel(const std::filesystem::path& path, const Model& model)
         w.string(a.name);
     }
     w.array(model.skinVertices);
+
+    // Streaming: the DAG's groups, then the pages last, so a reader can skip them and read pages
+    // from the file on demand.
+    w.array(model.lodGroups);
+    w.array(model.groupMembers);
+    w.array(model.groupDependencies);
+    w.array(model.pageData);
     if (!w.ok()) {
         EMBER_LOG_ERROR("Failed writing {}", path.string());
     }
@@ -320,11 +355,27 @@ std::optional<Model> readCookedModel(const std::filesystem::path& path)
         rig.animations.push_back({r.string(), d.duration, d.firstChannel, d.channelCount});
     }
     r.array(model.skinVertices);
-    if (!r.ok() || !rigValid(model)) {
+
+    r.array(model.lodGroups);
+    r.array(model.groupMembers);
+    r.array(model.groupDependencies);
+    // The pages stay in the file: their size, then the bytes.
+    const u64 pageBytes = r.value<u64>();
+    model.pageFile = path;
+    model.pageFileOffset = r.position();
+    if (!r.ok() || !rigValid(model) || !lodGroupsValid(model) || model.pageFileOffset + pageBytes > r.size()) {
         EMBER_LOG_ERROR("{} is truncated or corrupt", path.string());
         return std::nullopt;
     }
     return model;
+}
+
+bool readCookedPages(const std::filesystem::path& path, u64 offset, u64 size, void* out)
+{
+    std::ifstream file(path, std::ios::binary);
+    file.seekg(static_cast<std::streamoff>(offset));
+    file.read(static_cast<char*>(out), static_cast<std::streamsize>(size));
+    return file.good();
 }
 
 bool writeCookedEnvironment(const std::filesystem::path& path, const HdrImage& image)

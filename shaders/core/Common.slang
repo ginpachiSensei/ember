@@ -136,8 +136,12 @@ struct MeshletLod {
     float error;       // object space; 0 at level 0
     float parentError; // FLT_MAX at the roots
     uint level;        // 0 = full detail
+    uint group;        // the DAG group it is a member of (streaming; primitive-relative)
+    uint selfGroup;    // the group it was simplified from; NO_LOD_GROUP at level 0
     uint pad;
 };
+
+static const uint NO_LOD_GROUP = 0xffffffffu;
 
 // Which pipeline draws a draw (they differ in culling and alpha testing).
 static const uint BIN_OPAQUE = 0;       // back faces culled
