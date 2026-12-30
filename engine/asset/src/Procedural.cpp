@@ -12,6 +12,7 @@ u32 addMesh(Model& model, u32 material, std::vector<Vertex>&& vertices, std::vec
 {
     Primitive prim;
     prim.firstVertex = static_cast<u32>(model.vertices.size());
+    prim.vertexCount = static_cast<u32>(vertices.size());
     prim.firstIndex = static_cast<u32>(model.indices.size());
     prim.indexCount = static_cast<u32>(indices.size());
     prim.material = material;

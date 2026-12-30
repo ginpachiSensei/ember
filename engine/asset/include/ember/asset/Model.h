@@ -25,6 +25,14 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 32);
 
+// Which joints move a vertex, and how much: parallel to Model::vertices when the model has skins.
+// Weights are unorm16 and sum to 65535 (renormalized at load). Unused slots have weight 0.
+struct SkinVertex {
+    u16 joints[4]; // indices into the skin's joint list
+    u16 weights[4];
+};
+static_assert(sizeof(SkinVertex) == 16);
+
 struct Image {
     u32 width = 0;
     u32 height = 0;
@@ -68,6 +76,7 @@ struct Primitive {
     u32 meshletCount = 0;    // level 0 of the cluster LOD DAG: the full-detail mesh
     u32 lodMeshletCount = 0; // every level, level 0 first (== meshletCount when there is no DAG)
     u32 lodLevels = 0;       // levels in the DAG (1 = full detail only)
+    u32 vertexCount = 0;     // vertices [firstVertex, firstVertex + vertexCount) belong to it
 };
 
 // Meshlets: small clusters of a primitive's triangles, the unit that GPU culling and mesh shaders
@@ -116,10 +125,78 @@ struct Mesh {
     std::string name;
 };
 
-// A placement of a mesh in the model's scene (from the glTF node hierarchy, flattened).
+inline constexpr i32 kNoSkin = -1;
+
+// A placement of a mesh in the model's scene. `transform` is the node's rest-pose matrix (the glTF
+// hierarchy, flattened); with animation the node's animated matrix replaces it (Rig::nodes).
+// A skinned instance ignores its node: its joints place the vertices (glTF rules).
 struct Instance {
     mat4 transform{1.0f};
     u32 mesh = 0;
+    u32 node = 0;       // into Rig::nodes (when the model has a rig)
+    i32 skin = kNoSkin; // into Rig::skins
+    u32 pad = 0;
+};
+static_assert(sizeof(Instance) == 80);
+
+// --- Skeletal animation ----------------------------------------------------------------------
+
+// A node of the model's hierarchy, in its rest pose. Parents come before their children.
+struct Node {
+    vec3 translation{0.0f};
+    f32 pad0 = 0.0f;
+    quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    vec3 scale{1.0f};
+    i32 parent = -1;
+};
+static_assert(sizeof(Node) == 48);
+
+struct Skin {
+    u32 firstJoint = 0; // into Rig::joints, inverseBindMatrices and jointBounds
+    u32 jointCount = 0;
+};
+
+enum class AnimationPath : u8 { Translation, Rotation, Scale };
+enum class Interpolation : u8 { Linear, Step, CubicSpline };
+
+// One animated property of one node. Keyframe times are Rig::times[firstKey, firstKey + keyCount);
+// values (xyz, or a quaternion xyzw) are Rig::values from firstValue: one per key, or three per key
+// for cubic splines (in-tangent, value, out-tangent).
+struct AnimationChannel {
+    u32 node = 0;
+    u32 firstKey = 0;
+    u32 keyCount = 0;
+    u32 firstValue = 0;
+    AnimationPath path = AnimationPath::Translation;
+    Interpolation interpolation = Interpolation::Linear;
+    u16 pad = 0;
+};
+static_assert(sizeof(AnimationChannel) == 20);
+
+struct Animation {
+    std::string name;
+    f32 duration = 0.0f; // seconds: the last keyframe of any channel
+    u32 firstChannel = 0;
+    u32 channelCount = 0;
+};
+
+// Everything animation needs, small enough to copy (no vertex data). Empty for static models.
+struct Rig {
+    std::vector<Node> nodes;
+    std::vector<Skin> skins;
+    std::vector<u32> joints;               // node index per joint
+    std::vector<mat4> inverseBindMatrices; // per joint: mesh space -> the joint's space at bind time
+    // Per joint: a sphere (xyz center, w radius; mesh space, bind pose) around every vertex the joint
+    // influences. A skinned vertex is a weighted average of points inside its joints' moved spheres,
+    // so the moved spheres bound the animated mesh. Radius < 0: the joint moves no vertex.
+    std::vector<vec4> jointBounds;
+    std::vector<Animation> animations;
+    std::vector<AnimationChannel> channels;
+    std::vector<f32> times;
+    std::vector<vec4> values;
+
+    bool empty() const { return nodes.empty(); }
+    bool skinned() const { return !skins.empty(); }
 };
 
 struct Model {
@@ -131,6 +208,9 @@ struct Model {
     std::vector<Material> materials;
     std::vector<Image> images;
     std::string name;
+
+    Rig rig;                            // node hierarchy, skins, animations (empty: static model)
+    AssetVector<SkinVertex> skinVertices; // parallel to vertices when the rig has skins, else empty
 
     // Meshlets of every primitive (see Primitive::firstMeshlet). Empty until buildMeshlets runs.
     AssetVector<Meshlet> meshlets;

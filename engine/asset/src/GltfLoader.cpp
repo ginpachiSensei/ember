@@ -1,4 +1,5 @@
 #include "ember/asset/Model.h"
+#include "ember/asset/Animation.h"
 
 #include "ember/core/Log.h"
 #include "ember/core/Profile.h"
@@ -124,6 +125,37 @@ void generateNormals(AssetVector<Vertex>& vertices, u32 firstVertex, const u32* 
     }
 }
 
+// Joints and weights of one vertex, as SkinVertex: weights renormalized to sum to exactly 65535.
+SkinVertex skinVertex(const cgltf_accessor* joints, const cgltf_accessor* weights, usize v)
+{
+    SkinVertex out{};
+    if (!joints || !weights) {
+        return out; // no influences: the skinning shader leaves the vertex where it is
+    }
+    cgltf_uint j[4] = {};
+    f32 w[4] = {};
+    cgltf_accessor_read_uint(joints, v, j, 4);
+    cgltf_accessor_read_float(weights, v, w, 4);
+    f32 sum = 0.0f;
+    for (f32& x : w) {
+        x = std::max(x, 0.0f);
+        sum += x;
+    }
+    if (sum <= 0.0f) {
+        return out;
+    }
+    u32 total = 0;
+    u32 largest = 0;
+    for (u32 k = 0; k < 4; ++k) {
+        out.joints[k] = static_cast<u16>(std::min<cgltf_uint>(j[k], 0xffff));
+        out.weights[k] = static_cast<u16>(std::lround(w[k] / sum * 65535.0f));
+        total += out.weights[k];
+        largest = out.weights[k] > out.weights[largest] ? k : largest;
+    }
+    out.weights[largest] = static_cast<u16>(static_cast<i32>(out.weights[largest]) + 65535 - static_cast<i32>(total));
+    return out;
+}
+
 bool convertPrimitive(const cgltf_primitive& prim, const cgltf_data& data, Model& model)
 {
     if (prim.type != cgltf_primitive_type_triangles) {
@@ -132,6 +164,8 @@ bool convertPrimitive(const cgltf_primitive& prim, const cgltf_data& data, Model
     const cgltf_accessor* positions = nullptr;
     const cgltf_accessor* normals = nullptr;
     const cgltf_accessor* uvs = nullptr;
+    const cgltf_accessor* joints = nullptr;
+    const cgltf_accessor* weights = nullptr;
     for (cgltf_size i = 0; i < prim.attributes_count; ++i) {
         const cgltf_attribute& attr = prim.attributes[i];
         if (attr.type == cgltf_attribute_type_position) {
@@ -140,6 +174,10 @@ bool convertPrimitive(const cgltf_primitive& prim, const cgltf_data& data, Model
             normals = attr.data;
         } else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) {
             uvs = attr.data;
+        } else if (attr.type == cgltf_attribute_type_joints && attr.index == 0) {
+            joints = attr.data;
+        } else if (attr.type == cgltf_attribute_type_weights && attr.index == 0) {
+            weights = attr.data;
         }
     }
     if (!positions) {
@@ -152,6 +190,13 @@ bool convertPrimitive(const cgltf_primitive& prim, const cgltf_data& data, Model
     out.material = prim.material ? static_cast<u32>(prim.material - data.materials) : 0;
 
     const usize vertexCount = positions->count;
+    out.vertexCount = static_cast<u32>(vertexCount);
+    // Models with skins keep joint weights for every vertex (zero for unskinned primitives).
+    if (data.skins_count > 0) {
+        for (usize v = 0; v < vertexCount; ++v) {
+            model.skinVertices.push_back(skinVertex(joints, weights, v));
+        }
+    }
     model.vertices.resize(model.vertices.size() + vertexCount, Vertex{vec3(0.0f), vec3(0.0f), vec2(0.0f)});
     Vertex* verts = model.vertices.data() + out.firstVertex;
 
@@ -188,17 +233,136 @@ bool convertPrimitive(const cgltf_primitive& prim, const cgltf_data& data, Model
     return true;
 }
 
-void addNodeInstances(const cgltf_node& node, const cgltf_data& data, Model& model)
+// nodeMap: glTF node index -> Rig::nodes index (empty when the model has no rig).
+void addNodeInstances(const cgltf_node& node, const cgltf_data& data, const std::vector<u32>& nodeMap, Model& model)
 {
     if (node.mesh) {
         Instance instance;
         cgltf_node_transform_world(&node, glm::value_ptr(instance.transform));
         instance.mesh = static_cast<u32>(node.mesh - data.meshes);
+        const usize index = static_cast<usize>(&node - data.nodes);
+        instance.node = nodeMap.empty() ? 0u : nodeMap[index];
+        instance.skin = (node.skin && !nodeMap.empty()) ? static_cast<i32>(node.skin - data.skins) : kNoSkin;
         model.instances.push_back(instance);
     }
     for (cgltf_size i = 0; i < node.children_count; ++i) {
-        addNodeInstances(*node.children[i], data, model);
+        addNodeInstances(*node.children[i], data, nodeMap, model);
     }
+}
+
+// The rig: every node (parents first), skins, animations. Only for models with skins or animations.
+// Returns the glTF -> rig node index map.
+std::vector<u32> buildRig(const cgltf_data& data, Rig& rig)
+{
+    if (data.skins_count == 0 && data.animations_count == 0) {
+        return {};
+    }
+    std::vector<u32> nodeMap(data.nodes_count, 0);
+    // Depth first from every root, so parents come before their children.
+    std::vector<const cgltf_node*> stack;
+    for (cgltf_size i = data.nodes_count; i-- > 0;) {
+        if (!data.nodes[i].parent) {
+            stack.push_back(&data.nodes[i]);
+        }
+    }
+    while (!stack.empty()) {
+        const cgltf_node* n = stack.back();
+        stack.pop_back();
+        const usize index = static_cast<usize>(n - data.nodes);
+        nodeMap[index] = static_cast<u32>(rig.nodes.size());
+        Node node;
+        if (n->has_matrix) {
+            // Decompose: animated nodes always use TRS (glTF), so this only matters for static ones.
+            const mat4 m = glm::make_mat4(n->matrix);
+            node.translation = vec3(m[3]);
+            node.scale = vec3(glm::length(vec3(m[0])), glm::length(vec3(m[1])), glm::length(vec3(m[2])));
+            const glm::mat3 r(vec3(m[0]) / node.scale.x, vec3(m[1]) / node.scale.y, vec3(m[2]) / node.scale.z);
+            node.rotation = glm::normalize(glm::quat_cast(r));
+        } else {
+            if (n->has_translation) {
+                node.translation = glm::make_vec3(n->translation);
+            }
+            if (n->has_rotation) {
+                node.rotation = quat(n->rotation[3], n->rotation[0], n->rotation[1], n->rotation[2]);
+            }
+            if (n->has_scale) {
+                node.scale = glm::make_vec3(n->scale);
+            }
+        }
+        node.parent = n->parent ? static_cast<i32>(nodeMap[static_cast<usize>(n->parent - data.nodes)]) : -1;
+        rig.nodes.push_back(node);
+        for (cgltf_size c = n->children_count; c-- > 0;) {
+            stack.push_back(n->children[c]);
+        }
+    }
+
+    for (cgltf_size s = 0; s < data.skins_count; ++s) {
+        const cgltf_skin& skin = data.skins[s];
+        Skin out;
+        out.firstJoint = static_cast<u32>(rig.joints.size());
+        out.jointCount = static_cast<u32>(skin.joints_count);
+        for (cgltf_size j = 0; j < skin.joints_count; ++j) {
+            rig.joints.push_back(nodeMap[static_cast<usize>(skin.joints[j] - data.nodes)]);
+            mat4 inverseBind(1.0f);
+            if (skin.inverse_bind_matrices) {
+                cgltf_accessor_read_float(skin.inverse_bind_matrices, j, glm::value_ptr(inverseBind), 16);
+            }
+            rig.inverseBindMatrices.push_back(inverseBind);
+        }
+        rig.skins.push_back(out);
+    }
+
+    for (cgltf_size a = 0; a < data.animations_count; ++a) {
+        const cgltf_animation& animation = data.animations[a];
+        Animation out;
+        out.name = animation.name ? animation.name : "Animation " + std::to_string(a);
+        out.firstChannel = static_cast<u32>(rig.channels.size());
+        for (cgltf_size c = 0; c < animation.channels_count; ++c) {
+            const cgltf_animation_channel& channel = animation.channels[c];
+            const cgltf_animation_sampler* sampler = channel.sampler;
+            if (!channel.target_node || !sampler || !sampler->input || !sampler->output) {
+                continue;
+            }
+            AnimationChannel ch;
+            if (channel.target_path == cgltf_animation_path_type_translation) {
+                ch.path = AnimationPath::Translation;
+            } else if (channel.target_path == cgltf_animation_path_type_rotation) {
+                ch.path = AnimationPath::Rotation;
+            } else if (channel.target_path == cgltf_animation_path_type_scale) {
+                ch.path = AnimationPath::Scale;
+            } else {
+                continue; // morph target weights: not supported
+            }
+            ch.interpolation = sampler->interpolation == cgltf_interpolation_type_step           ? Interpolation::Step
+                               : sampler->interpolation == cgltf_interpolation_type_cubic_spline ? Interpolation::CubicSpline
+                                                                                                 : Interpolation::Linear;
+            ch.node = nodeMap[static_cast<usize>(channel.target_node - data.nodes)];
+            ch.firstKey = static_cast<u32>(rig.times.size());
+            ch.keyCount = static_cast<u32>(sampler->input->count);
+            for (cgltf_size k = 0; k < sampler->input->count; ++k) {
+                f32 t = 0.0f;
+                cgltf_accessor_read_float(sampler->input, k, &t, 1);
+                rig.times.push_back(t);
+                out.duration = std::max(out.duration, t);
+            }
+            const u32 components = ch.path == AnimationPath::Rotation ? 4 : 3;
+            const cgltf_size expected = ch.keyCount * (ch.interpolation == Interpolation::CubicSpline ? 3u : 1u);
+            if (sampler->output->count < expected) {
+                rig.times.resize(ch.firstKey);
+                continue; // malformed
+            }
+            ch.firstValue = static_cast<u32>(rig.values.size());
+            for (cgltf_size k = 0; k < expected; ++k) {
+                vec4 v(0.0f, 0.0f, 0.0f, 1.0f);
+                cgltf_accessor_read_float(sampler->output, k, &v.x, components);
+                rig.values.push_back(v);
+            }
+            rig.channels.push_back(ch);
+        }
+        out.channelCount = static_cast<u32>(rig.channels.size()) - out.firstChannel;
+        rig.animations.push_back(std::move(out));
+    }
+    return nodeMap;
 }
 
 } // namespace
@@ -287,17 +451,21 @@ std::optional<Model> loadGltf(const std::filesystem::path& path)
         model.meshes.push_back(out);
     }
 
+    const std::vector<u32> nodeMap = buildRig(*data, model.rig);
     const cgltf_scene* scene = data->scene ? data->scene : (data->scenes_count ? &data->scenes[0] : nullptr);
     if (scene) {
         for (cgltf_size i = 0; i < scene->nodes_count; ++i) {
-            addNodeInstances(*scene->nodes[i], *data, model);
+            addNodeInstances(*scene->nodes[i], *data, nodeMap, model);
         }
     } else {
         for (cgltf_size i = 0; i < data->nodes_count; ++i) {
             if (!data->nodes[i].parent) {
-                addNodeInstances(data->nodes[i], *data, model);
+                addNodeInstances(data->nodes[i], *data, nodeMap, model);
             }
         }
+    }
+    if (model.rig.skinned()) {
+        computeJointBounds(model);
     }
 
     for (auto& job : imageJobs) {
@@ -316,6 +484,10 @@ std::optional<Model> loadGltf(const std::filesystem::path& path)
     EMBER_LOG_INFO("Loaded '{}': {} meshes, {} instances, {} materials, {} images, {} triangles", model.name,
                    model.meshes.size(), model.instances.size(), model.materials.size(), model.images.size(),
                    model.indices.size() / 3);
+    if (!model.rig.empty()) {
+        EMBER_LOG_INFO("  rig: {} nodes, {} skins ({} joints), {} animations", model.rig.nodes.size(),
+                       model.rig.skins.size(), model.rig.joints.size(), model.rig.animations.size());
+    }
     return model;
 }
 
