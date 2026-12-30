@@ -457,6 +457,16 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         ImGui::SliderFloat("Error (px)", &settings.lodErrorPixels, 0.25f, 32.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
         ImGui::EndDisabled();
         ImGui::EndDisabled();
+        ImGui::BeginDisabled(!stats.visibilityBuffer);
+        ImGui::Checkbox("Software raster", &settings.softwareRaster);
+        ImGui::SetItemTooltip("Meshlets with pixel-sized triangles are rasterized by a compute shader\n"
+                              "(needs the visibility buffer and 64-bit buffer atomics). See view 'Rasterizer'.");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::BeginDisabled(!settings.softwareRaster);
+        ImGui::SliderFloat("Edge (px)", &settings.swRasterPixels, 0.5f, 32.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
 
         ImGui::Text("Draws: %u", stats.draws);
         if (stats.skinnedDraws > 0) {
@@ -475,6 +485,10 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
             ImGui::TextDisabled("  %u back-facing (normal cone)", stats.meshletsBackfacing);
         }
         ImGui::Text("Triangles: %.1fk", static_cast<f32>(stats.triangles) / 1000.0f);
+        if (stats.softwareRaster) {
+            ImGui::TextDisabled("  software: %u meshlets, %.1fk triangles", stats.swMeshlets,
+                                static_cast<f32>(stats.swTriangles) / 1000.0f);
+        }
         if (stats.visibilityBuffer) {
             ImGui::TextDisabled("Cluster list: room for %u", stats.clusterCapacity);
         }
@@ -497,7 +511,7 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
                                "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles",
-                               "LOD levels", "Motion vectors"};
+                               "LOD levels", "Motion vectors", "Rasterizer"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);

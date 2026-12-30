@@ -213,6 +213,16 @@ float3 motionColor(FrameData frame, float2 motion)
     return float3(0.5 + 0.5 * clamp(pixels / 16.0, -1.0, 1.0), 0.5) * 0.4;
 }
 
+// Debug view 14 (visibility buffer only): which rasterizer drew the pixel. Hardware is blue,
+// software (sw_raster.slang) orange, a little brighter or darker per meshlet.
+static const uint DEBUG_VIEW_RASTERIZER = 14;
+float3 rasterizerColor(FrameData frame, ShadingPoint p, bool software)
+{
+    float shade = 0.35 + 0.65 * saturate(dot(p.normal, normalize(frame.sunDirection)) * 0.5 + 0.5);
+    float3 base = software ? float3(1.0, 0.55, 0.15) : float3(0.2, 0.45, 1.0);
+    return base * (0.75 + 0.25 * idColor(p.cluster).g) * shade;
+}
+
 // The lit color of the point (or a debug view of it).
 float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
 {

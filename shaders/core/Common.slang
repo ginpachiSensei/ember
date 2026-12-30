@@ -202,9 +202,9 @@ struct CullView {
     uint hizSampler;  // min-reduction sampler
     uint hizMips;
     float lodScale;   // camera: pixels per unit of error at distance 1, over the error threshold
+    float pixelScale; // camera: pixels per unit at distance 1 (P11 * height / 2)
+    float swRasterPixels; // camera: meshlets with triangles smaller than this (edge, pixels) go to software
     uint pad0;
-    uint pad1;
-    uint pad2;
 };
 
 // Work for one task shader workgroup: up to 32 meshlets of one draw.
@@ -227,7 +227,9 @@ struct CullStats {
     uint meshletsBackfacing;
     uint meshletsOccluded;
     uint triangles;
-    uint pad[6];
+    uint swMeshlets;  // of meshletsDrawn: rasterized in software
+    uint swTriangles; // of triangles
+    uint pad[4];
 };
 
 static const uint DRAW_OCCLUSION = 1;      // task shader: test meshlets against the Hi-Z pyramid
@@ -235,6 +237,12 @@ static const uint DRAW_STATS = 2;          // count meshlets/triangles into Cull
 static const uint DRAW_MESHLET_CULLING = 4; // task shader: cull meshlets at all
 static const uint DRAW_VISIBILITY = 8;     // task shader: append the meshlets it keeps to the visible cluster list
 static const uint DRAW_LOD = 16;           // task shader: consider every LOD level, keep the meshlets in the camera's cut
+static const uint DRAW_SW_RASTER = 32;     // task shader: small-triangle meshlets go to the software raster list
+
+// The software raster list: SW_LIST_HEADER uints (count, 3 unused), then for each meshlet its slot
+// in the visible cluster list. sw_raster.slang rasterizes and empties it after each visibility pass.
+static const uint SW_LIST_HEADER = 4;
+static const uint SW_RASTER_MAX_GROUPS = 1024; // the raster's workgroups: enough to fill the GPU
 static const uint NO_CASCADE = 0xffffffff;
 
 // Push constants for mesh draws (depth, shadow, main and visibility passes).
@@ -245,6 +253,8 @@ struct DrawPush {
     CullView* views;
     CullStats* stats;
     uint* clusters;  // visibility pass: the visible cluster list
+    uint* swList;    // visibility pass with DRAW_SW_RASTER: the software raster list (SW_LIST_HEADER, then slots)
+    uint* swArgs;    // and its dispatch (x, 1, 1)
     uint view;    // which CullView the task shader culls meshlets against
     uint cascade; // shadow cascade; NO_CASCADE = camera
     uint flags;   // DRAW_*
@@ -260,8 +270,11 @@ struct DrawPush {
 // entries. Pixels of the visibility buffer point into it.
 struct VisibleCluster {
     uint drawIndex;
-    uint meshletIndex; // relative to the draw's first meshlet
+    uint meshletIndex; // relative to the draw's first meshlet; CLUSTER_SOFTWARE marks software raster
 };
+
+static const uint CLUSTER_SOFTWARE = 0x80000000u; // high bit of meshletIndex (debug view 14)
+static const uint CLUSTER_MESHLET_MASK = 0x7fffffffu;
 
 static const uint CLUSTER_LIST_HEADER = 4;
 

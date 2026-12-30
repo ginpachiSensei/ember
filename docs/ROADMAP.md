@@ -47,7 +47,7 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 - [x] Visibility buffer + material resolve (mesh shader path; forward stays as the fallback)
 - [x] Cluster LOD DAG (meshoptimizer partitioning + simplification, GPU cut in the task shader)
       ([design](design/cluster-lod.md))
-- [ ] Compute software rasterizer for tiny triangles
+- [x] Compute software rasterizer for tiny triangles ([design](design/software-raster.md))
 - [ ] Cluster page streaming
 
 ## Content essentials (before Phase 7)

@@ -34,6 +34,10 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.render.clusterLod = false;
         } else if (arg == "--lod-error" && hasValue) {
             desc.render.lodErrorPixels = std::stof(argv[++i]);
+        } else if (arg == "--no-sw-raster") {
+            desc.render.softwareRaster = false;
+        } else if (arg == "--sw-raster-px" && hasValue) {
+            desc.render.swRasterPixels = std::stof(argv[++i]);
         } else if (arg == "--no-meshlet-culling") {
             desc.render.meshletCulling = false;
         } else if (arg == "--no-async-compute") {

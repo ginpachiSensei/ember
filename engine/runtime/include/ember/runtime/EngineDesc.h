@@ -45,7 +45,8 @@ struct EngineDesc {
 //   --no-vsync           present immediately; for benchmarks (with vsync an idle GPU clocks down)
 //   --gpu-times          log each render pass's median GPU time at exit (frames after loading only)
 //   --view <n>           debug view (0 lit, 1 base color, 2 normals, 3 roughness, 4 metallic, 5 AO, 6 shadow,
-//                        7 cascades, 8 SSAO, 9 lights per cluster, 10 meshlets, 11 triangles, 12 LOD levels)
+//                        7 cascades, 8 SSAO, 9 lights per cluster, 10 meshlets, 11 triangles, 12 LOD levels,
+//                        13 motion vectors, 14 rasterizer)
 //   --no-mesh-shaders    draw with vertex shaders + indirect draws even if mesh shaders are available
 //   --no-visibility-buffer   forward shading (depth prepass + main pass) instead of visibility buffer + resolve
 //   --no-occlusion       GPU frustum culling only (no two-pass Hi-Z occlusion culling)
@@ -53,6 +54,8 @@ struct EngineDesc {
 //   --no-meshlet-culling no per-meshlet culling (task shader)
 //   --no-lod             no cluster LOD: draw every mesh at full detail
 //   --lod-error <px>     cluster LOD error threshold, in pixels (default 1)
+//   --no-sw-raster       no software rasterizer: the hardware draws every triangle
+//   --sw-raster-px <px>  software raster threshold: estimated triangle edge, in pixels (default 1)
 //   --no-async-compute   run light culling, shadow culling and SSAO on the graphics queue
 //   --no-taa             no temporal anti-aliasing (and no jitter)
 std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, EngineDesc& desc);

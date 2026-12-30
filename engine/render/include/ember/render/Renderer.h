@@ -90,6 +90,7 @@ enum class DebugView : u32 {
     Triangles,       // a color per triangle (visibility buffer; forward shows meshlets)
     LodLevels,       // a color per cluster LOD level (grey = full detail)
     MotionVectors,   // screen motion since last frame: grey = still, red/green = x/y (use with --no-taa)
+    Rasterizer,      // visibility buffer: which rasterizer drew the pixel (blue = hardware, orange = software)
 };
 
 struct RenderSettings {
@@ -132,6 +133,12 @@ struct RenderSettings {
     // LOD DAG whose error stays under lodErrorPixels on screen. Off: always full detail.
     bool clusterLod = true;
     f32 lodErrorPixels = 1.0f;
+    // Software rasterizer (visibility buffer; needs 64-bit buffer atomics): meshlets whose triangles
+    // are smaller than swRasterPixels on screen (estimated edge length) are rasterized by a compute
+    // shader, which beats the hardware rasterizer on pixel-sized triangles. Larger thresholds send
+    // more work its way; past a couple of pixels the hardware is faster (docs/design/software-raster.md).
+    bool softwareRaster = true;
+    f32 swRasterPixels = 1.0f;
 
     // Light culling, shadow culling and SSAO run on the compute queue, overlapping graphics work.
     // Off: they run on the graphics queue, which makes per-pass GPU times add up (no overlap).
@@ -149,6 +156,7 @@ struct RenderStats {
     bool visibilityBuffer = false;
     bool clusterLod = false;
     u32 clusterCapacity = 0;  // visibility buffer: room in the visible cluster list (every meshlet of every draw)
+    bool softwareRaster = false;
 
     // GPU culling results, read back from the GPU (so a couple of frames old). Camera only.
     u32 drawsEarly = 0;          // drawn in the first pass (visible last frame)
@@ -160,6 +168,8 @@ struct RenderStats {
     u32 meshletsBackfacing = 0;
     u32 meshletsOccluded = 0;
     u32 triangles = 0;
+    u32 swMeshlets = 0;          // of meshletsDrawn: rasterized in software
+    u32 swTriangles = 0;         // of triangles
 
     // Alpha-blended draws: culled and sorted on the CPU, this frame.
     u32 transparentDraws = 0; // in the scene

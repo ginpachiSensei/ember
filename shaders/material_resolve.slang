@@ -99,7 +99,9 @@ void csResolve(uint3 id : SV_DispatchThreadID)
     VisibleCluster cluster = clusterEntries(pc.clusters)[visibilitySlot(vis)];
     uint triangle = visibilityTriangle(vis);
     Draw draw = pc.draws[cluster.drawIndex];
-    Meshlet m = draw.meshlets[cluster.meshletIndex];
+    bool software = (cluster.meshletIndex & CLUSTER_SOFTWARE) != 0; // drawn by sw_raster.slang
+    uint meshletIndex = cluster.meshletIndex & CLUSTER_MESHLET_MASK;
+    Meshlet m = draw.meshlets[meshletIndex];
     uint3 corner = meshletTriangle(draw, m, triangle);
     Vertex v0 = meshletVertex(draw, m, corner.x);
     Vertex v1 = meshletVertex(draw, m, corner.y);
@@ -130,9 +132,9 @@ void csResolve(uint3 id : SV_DispatchThreadID)
     p.uvDx = interpolate(b.dx, v0.uv, v1.uv, v2.uv);
     p.uvDy = interpolate(b.dy, v0.uv, v1.uv, v2.uv);
     p.pixel = pixel;
-    p.cluster = cluster.drawIndex * 4096 + cluster.meshletIndex; // same ids as forward's meshlet view
+    p.cluster = cluster.drawIndex * 4096 + meshletIndex; // same ids as forward's meshlet view
     p.triangle = p.cluster * 128 + triangle;
-    p.lodLevel = draw.meshletLods[cluster.meshletIndex].level;
+    p.lodLevel = draw.meshletLods[meshletIndex].level;
     p.screenAo = true;
 
     // 4. Shade.
@@ -149,5 +151,7 @@ void csResolve(uint3 id : SV_DispatchThreadID)
     velocityOut[id.xy] = float4(motion, 0.0, 0.0);
     if (frame.debugView == DEBUG_VIEW_MOTION) {
         hdrOut[id.xy] = float4(motionColor(frame, motion), 1.0);
+    } else if (frame.debugView == DEBUG_VIEW_RASTERIZER) {
+        hdrOut[id.xy] = float4(rasterizerColor(frame, p, software), 1.0);
     }
 }

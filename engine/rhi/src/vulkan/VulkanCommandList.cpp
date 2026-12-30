@@ -324,6 +324,12 @@ void CommandList::dispatch(u32 groupsX, u32 groupsY, u32 groupsZ)
     vkCmdDispatch(m_impl->cmd, groupsX, groupsY, groupsZ);
 }
 
+void CommandList::dispatchIndirect(BufferHandle args, u64 offset)
+{
+    m_impl->flushBarriers();
+    vkCmdDispatchIndirect(m_impl->cmd, m_impl->device->buffer(args).buffer, offset);
+}
+
 void CommandList::drawIndirectCount(BufferHandle args, u64 offset, BufferHandle count, u64 countOffset, u32 maxDraws,
                                     u32 stride)
 {

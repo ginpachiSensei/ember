@@ -519,6 +519,26 @@ bool Device::Impl::createDevice()
     }
     EMBER_LOG_INFO("Mesh shaders: {}", features.meshShaders ? "yes" : "no (indirect draws instead)");
 
+    // Optional: 64-bit atomics on buffers (Vulkan 1.2 feature). The software rasterizer packs depth and
+    // a triangle id into one u64 per pixel and keeps the nearest with an atomic max; its merge pass, a
+    // fragment shader, clears the pixels it read (fragmentStoresAndAtomics).
+    {
+        VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supported12;
+        vkGetPhysicalDeviceFeatures2(gpu, &query);
+        if (supported12.shaderBufferInt64Atomics) {
+            chain.v12.shaderBufferInt64Atomics = VK_TRUE;
+            features.bufferInt64Atomics = true;
+        }
+        if (query.features.fragmentStoresAndAtomics) {
+            chain.core.features.fragmentStoresAndAtomics = VK_TRUE;
+            features.fragmentStores = true;
+        }
+    }
+    EMBER_LOG_INFO("64-bit buffer atomics: {}, fragment stores: {}", features.bufferInt64Atomics ? "yes" : "no",
+                   features.fragmentStores ? "yes" : "no");
+
     VkDeviceCreateInfo createInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     createInfo.pNext = &chain.core;
     createInfo.queueCreateInfoCount = static_cast<u32>(queueInfos.size());

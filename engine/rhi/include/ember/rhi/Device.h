@@ -134,6 +134,8 @@ public:
     // Optional GPU features, enabled when the GPU has them.
     struct Features {
         bool meshShaders = false; // VK_EXT_mesh_shader: task + mesh shader pipelines
+        bool bufferInt64Atomics = false; // 64-bit atomic min/max on storage buffers (software rasterizer)
+        bool fragmentStores = false;     // fragment shaders may write storage buffers (software raster merge)
     };
     const Features& features() const;
 

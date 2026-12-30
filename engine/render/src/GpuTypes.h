@@ -174,9 +174,9 @@ struct CullView {
     u32 hizSampler;
     u32 hizMips;
     f32 lodScale; // camera: pixels per unit of error at distance 1, over the error threshold
+    f32 pixelScale;     // camera: pixels per unit at distance 1
+    f32 swRasterPixels; // camera: software raster threshold (triangle edge, pixels)
     u32 pad0;
-    u32 pad1;
-    u32 pad2;
 };
 static_assert(sizeof(CullView) == 208);
 
@@ -196,7 +196,9 @@ struct CullStats {
     u32 meshletsBackfacing;
     u32 meshletsOccluded;
     u32 triangles;
-    u32 pad[6];
+    u32 swMeshlets;
+    u32 swTriangles;
+    u32 pad[4];
 };
 static_assert(sizeof(CullStats) == 64);
 
@@ -205,6 +207,9 @@ inline constexpr u32 kDrawStats = 2;
 inline constexpr u32 kDrawMeshletCulling = 4;
 inline constexpr u32 kDrawVisibility = 8;
 inline constexpr u32 kDrawLod = 16;
+inline constexpr u32 kDrawSwRaster = 32;
+inline constexpr u32 kSwListHeader = 16; // bytes before the slots: count, 3 unused
+inline constexpr u32 kSwRasterMaxGroups = 1024; // SW_RASTER_MAX_GROUPS
 inline constexpr u32 kNoCascade = 0xffffffffu;
 
 struct DrawPush {
@@ -214,12 +219,14 @@ struct DrawPush {
     u64 views;
     u64 stats;
     u64 clusters;
+    u64 swList;
+    u64 swArgs;
     u32 view;
     u32 cascade;
     u32 flags;
     u32 pad;
 };
-static_assert(sizeof(DrawPush) == 64);
+static_assert(sizeof(DrawPush) == 80);
 
 // --- Visibility buffer ---------------------------------------------------------------------------
 
@@ -244,6 +251,23 @@ struct ResolvePush {
     uvec2 size;
 };
 static_assert(sizeof(ResolvePush) == 48);
+
+// shaders/sw_raster.slang
+struct SwRasterPush {
+    u64 frame;
+    u64 draws;
+    u64 clusters;
+    u64 list;
+    u64 args;
+    u64 pixels;
+    u64 tiles;
+    u64 tileList;
+    u64 tileArgs;
+    uvec2 size;
+    u32 tilesX;
+    u32 tileWords;
+};
+static_assert(sizeof(SwRasterPush) == 88);
 
 inline constexpr u32 kCullModeAll = 0;
 inline constexpr u32 kCullModeEarly = 1;

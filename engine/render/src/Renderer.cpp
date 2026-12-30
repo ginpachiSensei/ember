@@ -188,6 +188,11 @@ struct Pipelines {
     // double-sided materials, so a glass sphere's far side shows through its near side).
     std::array<PipelineHandle, 2> transparent;
     PipelineHandle shadowTransparent; // blended draws in the shadow cascades (dithered)
+    // Software rasterizer (sw_raster.slang): only with mesh shaders and 64-bit buffer atomics.
+    PipelineHandle swRaster;
+    PipelineHandle swReset;
+    PipelineHandle swClearTiles;
+    PipelineHandle swMerge;
 
     // Every pipeline that must exist; the mesh shader ones are listed separately (they're optional).
     auto required()
@@ -206,6 +211,7 @@ struct Pipelines {
                           &mesh.main[1],       &mesh.main[2],       &mesh.shadow[0],    &mesh.shadow[1],
                           &mesh.visibility[0], &mesh.visibility[1], &mesh.visibility[2]};
     }
+    auto softwareRaster() { return std::array{&swRaster, &swReset, &swClearTiles, &swMerge}; }
 };
 
 // GPU-written draw lists for one pass: per list a 16-byte header in `args` (the indirect arguments
@@ -344,6 +350,14 @@ struct Renderer::Impl {
     // stable when the scene changes; that only costs a frame of extra late-pass draws.
     BufferHandle visibility;
     u32 visibilityCapacity = 0;
+    // Software rasterizer: its list (persistent, emptied after each use) and one u64 per pixel
+    // (persistent, all zero between passes: the merge pass clears what it reads).
+    BufferHandle swList;
+    u32 swListCapacity = 0;
+    BufferHandle swArgs; // the raster's dispatch, written by the task shaders, reset after use
+    BufferHandle swPixels;
+    u32 swPixelsWidth = 0;
+    u32 swPixelsHeight = 0;
 
     std::filesystem::path capturePath;
     BufferHandle captureBuffer;
@@ -371,6 +385,9 @@ struct Renderer::Impl {
     void ensureHistory(u32 width, u32 height);
     BufferHandle drawBuffer(u32 count);
     BufferHandle visibilityBuffer(u32 count);
+    bool softwareRasterSupported() const;
+    BufferHandle softwareRasterList(u32 capacity);
+    BufferHandle softwareRasterPixels(u32 width, u32 height);
     TextureHandle createSolidTexture(u32 rgba, const char* name);
     void writeCapture();
 
@@ -475,6 +492,9 @@ void Renderer::Impl::shutdown()
         }
     }
     device.destroyBuffer(visibility);
+    device.destroyBuffer(swList);
+    device.destroyBuffer(swArgs);
+    device.destroyBuffer(swPixels);
     for (TextureHandle texture : {whiteTexture, blackTexture, flatNormalTexture, environment, irradiance, prefiltered,
                                   brdfLut, equirect, exposure, history[0], history[1]}) {
         device.destroyTexture(texture);
@@ -530,6 +550,45 @@ BufferHandle Renderer::Impl::visibilityBuffer(u32 count)
     return visibility;
 }
 
+bool Renderer::Impl::softwareRasterSupported() const
+{
+    const Device::Features& f = device.features();
+    return f.meshShaders && f.bufferInt64Atomics && f.fragmentStores;
+}
+
+// Room for `capacity` cluster slots; a new list starts empty (all zero).
+BufferHandle Renderer::Impl::softwareRasterList(u32 capacity)
+{
+    if (capacity > swListCapacity || !swList.isValid()) {
+        device.destroyBuffer(swList);
+        swListCapacity = std::max(capacity + capacity / 2, 256u);
+        const std::vector<u8> zeros(gpu::kSwListHeader + u64(swListCapacity) * sizeof(u32), 0);
+        swList = device.createBuffer({.size = zeros.size(), .usage = BufferUsage::Storage, .debugName = "Software raster list"},
+                                     zeros.data());
+    }
+    if (!swArgs.isValid()) {
+        const std::array<u32, 4> args = {0, 1, 1, 0}; // no workgroups
+        swArgs = device.createBuffer({.size = sizeof(args),
+                                      .usage = BufferUsage::Storage | BufferUsage::Indirect,
+                                      .debugName = "Software raster dispatch"},
+                                     args.data());
+    }
+    return swList;
+}
+
+BufferHandle Renderer::Impl::softwareRasterPixels(u32 width, u32 height)
+{
+    if (width != swPixelsWidth || height != swPixelsHeight || !swPixels.isValid()) {
+        device.destroyBuffer(swPixels);
+        const std::vector<u8> zeros(u64(width) * height * sizeof(u64), 0);
+        swPixels = device.createBuffer({.size = zeros.size(), .usage = BufferUsage::Storage, .debugName = "Software raster pixels"},
+                                       zeros.data());
+        swPixelsWidth = width;
+        swPixelsHeight = height;
+    }
+    return swPixels;
+}
+
 bool Renderer::Impl::createPipelines()
 {
     EMBER_PROFILE_FUNCTION();
@@ -560,6 +619,11 @@ bool Renderer::Impl::createPipelines()
     const std::vector<u32>& meshletDepth = meshShading ? shaders.get("meshlet_depth") : noCode;
     const std::vector<u32>& meshletVis = meshShading ? shaders.get("meshlet_vis") : noCode;
     if (meshShading && (meshletTask.empty() || meshletMain.empty() || meshletDepth.empty() || meshletVis.empty())) {
+        return false;
+    }
+    const bool softwareRaster = softwareRasterSupported();
+    const std::vector<u32>& swRaster = softwareRaster ? shaders.get("sw_raster") : noCode;
+    if (softwareRaster && swRaster.empty()) {
         return false;
     }
 
@@ -732,12 +796,32 @@ bool Renderer::Impl::createPipelines()
     p.exposure = device.createComputePipeline({{exposureShader, "csExposure"}, "Auto exposure"});
     p.resolve = device.createComputePipeline({{resolve, "csResolve"}, "Material resolve"});
     p.skinning = device.createComputePipeline({{skinning, "csSkin"}, "Skinning"});
+    if (softwareRaster) {
+        p.swRaster = device.createComputePipeline({{swRaster, "csRaster"}, "Software raster"});
+        p.swReset = device.createComputePipeline({{swRaster, "csReset"}, "Software raster: reset"});
+        p.swClearTiles = device.createComputePipeline({{swRaster, "csClearTiles"}, "Software raster: clear tiles"});
+        // Merge: software pixels into the visibility + depth buffers, depth tested against the hardware's.
+        GraphicsPipelineDesc desc;
+        desc.vertex = {swRaster, "vsMerge"};
+        desc.fragment = {swRaster, "psMerge"};
+        desc.colorFormats[0] = kVisibilityFormat;
+        desc.colorCount = 1;
+        desc.depthFormat = kDepthFormat;
+        desc.depthTest = true;
+        desc.depthWrite = true;
+        desc.depthCompare = CompareOp::Greater; // reverse-Z
+        desc.cull = CullMode::None;
+        desc.debugName = "Software raster: merge";
+        p.swMerge = device.createGraphicsPipeline(desc);
+    }
 
     const auto required = p.required();
     const auto meshPipelines = p.meshShading();
-    const bool ok = std::all_of(required.begin(), required.end(), [](PipelineHandle* h) { return h->isValid(); }) &&
-                    (!meshShading || std::all_of(meshPipelines.begin(), meshPipelines.end(),
-                                                 [](PipelineHandle* h) { return h->isValid(); }));
+    const auto swPipelines = p.softwareRaster();
+    auto valid = [](PipelineHandle* h) { return h->isValid(); };
+    const bool ok = std::all_of(required.begin(), required.end(), valid) &&
+                    (!meshShading || std::all_of(meshPipelines.begin(), meshPipelines.end(), valid)) &&
+                    (!softwareRaster || std::all_of(swPipelines.begin(), swPipelines.end(), valid));
     if (!ok) {
         EMBER_LOG_ERROR("Some pipelines failed to build; keeping the previous ones");
         destroyPipelines(p);
@@ -757,6 +841,10 @@ void Renderer::Impl::destroyPipelines(Pipelines& p)
         *h = {};
     }
     for (PipelineHandle* h : p.meshShading()) {
+        device.destroyPipeline(*h);
+        *h = {};
+    }
+    for (PipelineHandle* h : p.softwareRaster()) {
         device.destroyPipeline(*h);
         *h = {};
     }
@@ -1125,6 +1213,9 @@ void Renderer::Impl::writeCapture()
         if (s.skinnedDraws > 0) {
             EMBER_LOG_INFO("Skinned: {} draws, {} vertices", s.skinnedDraws, s.skinnedVertices);
         }
+        if (s.softwareRaster) {
+            EMBER_LOG_INFO("Software raster: {} meshlets, {} triangles", s.swMeshlets, s.swTriangles);
+        }
     }
     capturePending = false;
     capturePath.clear();
@@ -1442,6 +1533,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         r.stats.meshletsBackfacing = s.meshletsBackfacing;
         r.stats.meshletsOccluded = s.meshletsOccluded;
         r.stats.triangles = s.triangles;
+        r.stats.swMeshlets = s.swMeshlets;
+        r.stats.swTriangles = s.swTriangles;
     }
 
     // --- Draws: everything that might be visible. The GPU culls them. ----------------------------
@@ -1461,6 +1554,9 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     // level's meshlets are candidates, so lists and the cluster list are sized for all of them.
     const bool clusterLod = meshShaders && settings.clusterLod;
     r.stats.clusterLod = clusterLod;
+    // The software rasterizer writes into the visibility buffer (and its cluster ids into the list).
+    const bool softwareRaster = visibilityBuffer && settings.softwareRaster && r.softwareRasterSupported();
+    r.stats.softwareRaster = softwareRaster;
     const u64 candidateMeshlets = clusterLod ? drawInfo.lodMeshlets : drawInfo.meshlets;
     const u32 candidateTaskItems = clusterLod ? drawInfo.lodTaskItems : drawInfo.taskItems;
     // Room for every candidate meshlet of every draw: each is drawn at most once (early or late pass).
@@ -1561,6 +1657,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         v.hizMips = hizMips;
         // Cluster LOD: error e at distance d covers e / d * P11 * height / 2 pixels.
         v.lodScale = projNoJitter[1][1] * static_cast<f32>(height) * 0.5f / std::max(settings.lodErrorPixels, 1e-3f);
+        v.pixelScale = projNoJitter[1][1] * static_cast<f32>(height) * 0.5f;
+        v.swRasterPixels = settings.swRasterPixels;
         // hizTexture: set after the graph is compiled
         for (u32 c = 0; c < cascadeCount; ++c) {
             gpu::CullView& cv = cullViews[1 + c];
@@ -1730,6 +1828,23 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         visibilityBuffer ? graph.createBuffer("Visible clusters", gpu::kClusterListHeader +
                                                                       u64(clusterCapacity) * sizeof(gpu::VisibleCluster))
                          : RGBuffer{};
+    // Software rasterizer: the task shaders append small-triangle meshlets to the list, a compute pass
+    // after each visibility pass rasterizes them into the pixel buffer, and one merge pass at the end
+    // folds that into the visibility and depth buffers (the nearest pixel wins, in any order).
+    const RGBuffer swList =
+        softwareRaster ? graph.importBuffer("Software raster list", r.softwareRasterList(clusterCapacity)) : RGBuffer{};
+    const RGBuffer swArgs = softwareRaster ? graph.importBuffer("Software raster dispatch", r.swArgs) : RGBuffer{};
+    const RGBuffer swPixels =
+        softwareRaster ? graph.importBuffer("Software raster pixels", r.softwareRasterPixels(width, height)) : RGBuffer{};
+    // The tiles (8x8 pixels) it touched: a bit mask, a list, and the merge's indirect draw over them.
+    const u32 swTilesX = (width + 7) / 8;
+    const u32 swTileCount = swTilesX * ((height + 7) / 8);
+    const u32 swTileWords = (swTileCount + 31) / 32;
+    const RGBuffer swTiles =
+        softwareRaster ? graph.createBuffer("Software raster tile mask", u64(swTileWords) * sizeof(u32)) : RGBuffer{};
+    const RGBuffer swTileList =
+        softwareRaster ? graph.createBuffer("Software raster tiles", u64(swTileCount) * sizeof(u32)) : RGBuffer{};
+    const RGBuffer swTileArgs = softwareRaster ? graph.createBuffer("Software raster merge args", 32) : RGBuffer{};
     const RGTexture hiz =
         occlusion ? graph.createTexture("Hi-Z pyramid",
                                         {.width = hizWidth, .height = hizHeight, .mipLevels = hizMips, .format = Format::R32Float})
@@ -1826,21 +1941,101 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                               b.write(clusterList); // the task shaders append to it
                               b.colorAttachment(visBuffer, load, vec4(0.0f)); // 0 = no geometry
                           }
+                          if (softwareRaster) {
+                              b.write(swList); // and to this
+                              b.write(swArgs);
+                          }
                           b.depthAttachment(depth, load, 0.0f);
                       },
-                      [rp, lists, meshShaders, visibilityBuffer, listCapacity, drawBase, flags, cullStats,
-                       clusterList](RGContext& ctx) {
+                      [rp, lists, meshShaders, visibilityBuffer, softwareRaster, listCapacity, drawBase, flags, cullStats,
+                       clusterList, swList, swArgs](RGContext& ctx) {
                           gpu::DrawPush push = drawBase;
                           push.flags = flags | (meshShaders ? gpu::kDrawStats : 0u) |
-                                       (visibilityBuffer ? gpu::kDrawVisibility : 0u);
+                                       (visibilityBuffer ? gpu::kDrawVisibility : 0u) |
+                                       (softwareRaster ? gpu::kDrawSwRaster : 0u);
                           push.stats = meshShaders ? ctx.address(cullStats) : 0;
                           push.clusters = visibilityBuffer ? ctx.address(clusterList) : 0;
+                          push.swList = softwareRaster ? ctx.address(swList) : 0;
+                          push.swArgs = softwareRaster ? ctx.address(swArgs) : 0;
                           const DrawPipelines& pipelines = meshShaders ? rp->pipelines.mesh : rp->pipelines.vertex;
                           for (u32 bin = 0; bin < gpu::kCameraBins; ++bin) {
                               drawList(ctx, lists, bin, listCapacity, meshShaders,
                                        visibilityBuffer ? pipelines.visibility[bin] : pipelines.depth[bin], push);
                           }
                           rp->stats.indirectCalls += gpu::kCameraBins;
+                      });
+    };
+
+    // The software rasterizer's share of a visibility pass (see sw_raster.slang): rasterize the list
+    // (the task shaders sized the dispatch), then empty it. The first one of the frame empties the
+    // tile mask and list first.
+    gpu::SwRasterPush swBase{};
+    swBase.frame = frameAddress;
+    swBase.draws = drawsAddress;
+    swBase.size = size;
+    swBase.tilesX = swTilesX;
+    swBase.tileWords = swTileWords;
+    auto swPush = [=](RGContext& ctx) {
+        gpu::SwRasterPush push = swBase;
+        push.clusters = ctx.address(clusterList);
+        push.list = ctx.address(swList);
+        push.args = ctx.address(swArgs);
+        push.pixels = ctx.address(swPixels);
+        push.tiles = ctx.address(swTiles);
+        push.tileList = ctx.address(swTileList);
+        push.tileArgs = ctx.address(swTileArgs);
+        return push;
+    };
+    auto addSoftwareRaster = [&](const char* name, const char* resetName, bool first) {
+        graph.addPass(name, RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(swArgs, ResourceState::IndirectArgument);
+                          b.read(swList);
+                          b.read(clusterList);
+                          b.write(swPixels);
+                          b.write(swTiles);
+                          b.write(swTileList);
+                          b.write(swTileArgs);
+                      },
+                      [rp, swPush, swArgs, swTiles, swTileArgs, first](RGContext& ctx) {
+                          const gpu::SwRasterPush push = swPush(ctx);
+                          if (first) {
+                              ctx.cmd.bindPipeline(rp->pipelines.swClearTiles);
+                              ctx.cmd.pushConstants(push);
+                              ctx.cmd.dispatch((push.tileWords + 63) / 64);
+                              ctx.cmd.barrier(ctx.buffer(swTiles), ResourceState::ShaderReadWrite);
+                              ctx.cmd.barrier(ctx.buffer(swTileArgs), ResourceState::ShaderReadWrite);
+                          }
+                          ctx.cmd.bindPipeline(rp->pipelines.swRaster);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatchIndirect(ctx.buffer(swArgs));
+                      });
+        graph.addPass(resetName, RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.write(swList);
+                          b.write(swArgs);
+                      },
+                      [rp, swPush](RGContext& ctx) {
+                          ctx.cmd.bindPipeline(rp->pipelines.swReset);
+                          ctx.cmd.pushConstants(swPush(ctx));
+                          ctx.cmd.dispatch(1);
+                      });
+    };
+    // Once, after the last one: a quad per touched tile.
+    auto addSoftwareMerge = [&]() {
+        graph.addPass("Software raster merge", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(swTileArgs, ResourceState::IndirectArgument);
+                          b.read(swTileList);
+                          b.write(swPixels);
+                          b.colorAttachment(visBuffer, LoadOp::Load, vec4(0.0f));
+                          b.depthAttachment(depth, LoadOp::Load, 0.0f);
+                      },
+                      [rp, swPush, swTileArgs](RGContext& ctx) {
+                          ctx.cmd.bindPipeline(rp->pipelines.swMerge);
+                          ctx.cmd.pushConstants(swPush(ctx));
+                          const BufferHandle args = ctx.buffer(swTileArgs);
+                          ctx.cmd.drawIndirectCount(args, 0, args, 16, 1);
                       });
     };
 
@@ -1855,6 +2050,10 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     const char* earlyName = visibilityBuffer ? (occlusion ? "Visibility (early)" : "Visibility")
                                              : (occlusion ? "Depth prepass (early)" : "Depth prepass");
     addDepthPass(earlyName, earlyLists, LoadOp::Clear, meshletFlags, {});
+    if (softwareRaster) {
+        addSoftwareRaster(occlusion ? "Software raster (early)" : "Software raster",
+                          occlusion ? "Software raster reset (early)" : "Software raster reset", true);
+    }
 
     if (occlusion) {
         // Hi-Z pyramid: mip 0 from the depth buffer, then each mip from the previous one.
@@ -1890,6 +2089,12 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         addCullPass("Cull (late)", RGQueue::Graphics, late);
         addDepthPass(visibilityBuffer ? "Visibility (late)" : "Depth prepass (late)", lateLists, LoadOp::Load,
                      meshletFlags | gpu::kDrawOcclusion, hiz);
+        if (softwareRaster) {
+            addSoftwareRaster("Software raster (late)", "Software raster reset (late)", false);
+        }
+    }
+    if (softwareRaster) {
+        addSoftwareMerge();
     }
 
     // Shadow casters (async compute, overlapping the depth prepass): frustum culling per cascade.
