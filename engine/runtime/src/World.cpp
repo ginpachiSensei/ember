@@ -14,6 +14,16 @@ void World::registerBuiltInModel(render::Renderer& renderer, const Guid& guid, c
     m_models[guid] = loaded;
 }
 
+bool World::modelBounds(const render::Renderer& renderer, const Guid& model, vec3& outMin, vec3& outMax) const
+{
+    const auto it = m_models.find(model);
+    if (it == m_models.end() || !it->second.handle.isValid() || !renderer.isModelReady(it->second.handle)) {
+        return false;
+    }
+    renderer.modelBounds(it->second.handle, outMin, outMax);
+    return true;
+}
+
 void World::setEnvironment(const Guid& environment)
 {
     if (environment != m_environment) {

@@ -9,6 +9,9 @@
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 
+#include <cstddef>
+#include <utility>
+
 namespace ember::platform {
 
 namespace {
@@ -99,6 +102,45 @@ void Window::setRelativeMouseMode(bool enabled)
     }
 }
 
+void Window::showOpenFileDialog(std::span<const FileFilter> filters, bool allowMany)
+{
+    {
+        std::lock_guard lock(m_openedMutex);
+        if (m_dialogOpen) {
+            return; // one at a time: SDL still reads the previous dialog's filters
+        }
+        m_dialogOpen = true;
+    }
+    m_dialogFilters.assign(filters.begin(), filters.end());
+    m_dialogFilterPointers.clear();
+    for (const FileFilter& f : m_dialogFilters) {
+        m_dialogFilterPointers.push_back({f.name.c_str(), f.pattern.c_str()});
+    }
+    static_assert(sizeof(DialogFilter) == sizeof(SDL_DialogFileFilter) &&
+                  offsetof(DialogFilter, pattern) == offsetof(SDL_DialogFileFilter, pattern));
+    auto callback = [](void* userdata, const char* const* files, int /*filter*/) {
+        auto* self = static_cast<Window*>(userdata);
+        std::lock_guard lock(self->m_openedMutex);
+        self->m_dialogOpen = false;
+        if (!files) {
+            EMBER_LOG_ERROR("Open file dialog failed: {}", SDL_GetError());
+            return;
+        }
+        for (; *files; ++files) {
+            self->m_openedFiles.emplace_back(*files);
+        }
+    };
+    SDL_ShowOpenFileDialog(callback, this, m_window,
+                           reinterpret_cast<const SDL_DialogFileFilter*>(m_dialogFilterPointers.data()),
+                           static_cast<int>(m_dialogFilterPointers.size()), nullptr, allowMany);
+}
+
+std::vector<std::string> Window::takeOpenedFiles()
+{
+    std::lock_guard lock(m_openedMutex);
+    return std::exchange(m_openedFiles, {});
+}
+
 void Window::pollEvents()
 {
     m_pressed.fill(false);
@@ -170,6 +212,12 @@ void Window::pollEvents()
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             m_keys.fill(false);
             m_mouse.fill(false);
+            break;
+        case SDL_EVENT_DROP_FILE:
+            if (event.drop.data) {
+                std::lock_guard lock(m_openedMutex);
+                m_openedFiles.emplace_back(event.drop.data);
+            }
             break;
         default:
             break;
