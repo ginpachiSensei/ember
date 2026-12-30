@@ -1,10 +1,29 @@
 #include "ember/runtime/EngineDesc.h"
 
+#include <cstdlib>
+
 namespace ember::runtime {
 
 std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, EngineDesc& desc)
 {
     std::vector<std::string> rest;
+    auto parseDisplay = [](const std::string& text) {
+        return text == "off" ? platform::WindowDesc::kOffscreen : std::stoi(text);
+    };
+#if defined(_MSC_VER)
+    char* display = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&display, &length, "EMBER_DISPLAY") == 0 && display) {
+        if (*display) {
+            desc.display = parseDisplay(display);
+        }
+        std::free(display);
+    }
+#else
+    if (const char* display = std::getenv("EMBER_DISPLAY"); display && *display) {
+        desc.display = parseDisplay(display);
+    }
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool hasValue = i + 1 < argc;
@@ -46,6 +65,10 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.render.meshletCulling = false;
         } else if (arg == "--no-async-compute") {
             desc.render.asyncCompute = false;
+        } else if (arg == "--display" && hasValue) {
+            desc.display = parseDisplay(argv[++i]);
+        } else if (arg == "--no-ssgi") {
+            desc.render.ssgi = false;
         } else if (arg == "--no-taa") {
             desc.render.taa = false;
         } else {

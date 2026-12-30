@@ -130,7 +130,9 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
   -> cull (late) -> visibility (late) -> software raster (late) -> software raster merge
   -> view depth -> [SSAO -> SSAO blur]
                    [cull (shadows)] -> shadow cascades (4 in one atlas)   <- overlaps SSAO
-  material resolve (compute: per pixel, sun + CSM, clustered lights, IBL x SSAO, sky; HDR + motion vectors)
+  -> SSGI trace -> SSGI temporal -> SSGI blur (half res; reads last frame's TAA history)
+  material resolve (compute: per pixel, sun + CSM, clustered lights, SSGI or IBL diffuse x SSAO,
+                    IBL specular, sky; HDR + motion vectors)
   -> transparent (blended draws, CPU sorted back to front, forward lit) -> TAA (history ping-pong) -> bloom (half-res mip chain) -> auto exposure (histogram) -> tonemap -> ImGui
   ```
 
@@ -198,6 +200,17 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     ids and `SV_Depth` into the visibility and depth buffers (nearest wins) and clears the pixels.
   - Id views match hardware-only captures. On `--stress 64 --no-lod` the geometry passes go from
     0.35 to 0.25 ms. With LOD on the test meshes, few meshlets qualify, and it costs ~0.035 ms.
+- **Screen-space GI** (Phase 7; [design](design/ssgi.md)). Diffuse bounce light from what is on
+  screen.
+  - At half resolution, one cosine-weighted ray per pixel is marched through the view depth.
+    A hit reads last frame's lit color (the TAA history, reprojected); a miss reads the
+    environment.
+  - The result is accumulated over frames (camera reprojection with a depth check) and blurred
+    with depth weights.
+  - The shading upsamples it, again with depth weights, and uses it in place of the irradiance
+    map. SSAO still multiplies it as short-range occlusion.
+  - Light bounces once more every frame. It needs TAA. Costs ~0.21 ms at 1600x900 on an
+    RTX 4060.
 - **Cluster page streaming** (Phase 6; [design](design/cluster-streaming.md)). A streamed model
   keeps only some of its LOD DAG groups in GPU memory: the roots always, finer groups while the
   camera wants them. Each group is a self-contained page in a fixed pool (`--streaming-pool-mb`,

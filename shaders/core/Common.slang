@@ -51,6 +51,8 @@ struct Light {
     float3 pad;
 };
 
+static const uint NO_TEXTURE = 0xffffffffu; // a bindless index that means "none"
+
 struct FrameData {
     float4x4 view;
     float4x4 proj;               // with the TAA jitter
@@ -113,7 +115,7 @@ struct FrameData {
     uint* streamFrames;   // per global DAG group: the last streamFrame it was requested in
     uint streamCapacity;  // entries the request list holds
     uint streamFrame;     // never 0, so cleared words never match
-    uint pad1;
+    uint giTexture;       // sampled index: screen-space GI (ssgi.slang), half resolution; NO_TEXTURE: off
     uint pad2;
 };
 

@@ -91,6 +91,7 @@ enum class DebugView : u32 {
     LodLevels,       // a color per cluster LOD level (grey = full detail)
     MotionVectors,   // screen motion since last frame: grey = still, red/green = x/y (use with --no-taa)
     Rasterizer,      // visibility buffer: which rasterizer drew the pixel (blue = hardware, orange = software)
+    GlobalIllumination, // diffuse irradiance: screen-space GI, or the irradiance map x SSAO without it
 };
 
 struct RenderSettings {
@@ -117,6 +118,11 @@ struct RenderSettings {
     bool ssao = true;
     f32 ssaoRadius = 0.6f;   // meters
     f32 ssaoIntensity = 1.0f;
+    // Screen-space GI: diffuse bounce light from what is on screen, in place of the irradiance map
+    // and SSAO. Needs TAA (it reads last frame's image).
+    bool ssgi = true;
+    f32 ssgiRadius = 3.0f;    // longest ray, meters
+    f32 ssgiThickness = 0.3f; // how deep a surface is assumed to be behind the depth buffer, meters
     bool taa = true;
     bool bloom = true;
     f32 bloomStrength = 0.04f;

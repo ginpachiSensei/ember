@@ -60,8 +60,12 @@ the Inspector's Animator picks the clip, speed and playhead.
 Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>` (also used by
 captures, which otherwise use the built-in scene),
 `--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views;
-13 = motion vectors, best with `--no-taa`; 14 = hardware vs software rasterizer),
-`--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable), `--no-taa`.
+13 = motion vectors, best with `--no-taa`; 14 = hardware vs software rasterizer; 15 = diffuse
+irradiance, to compare screen-space GI on and off),
+`--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable), `--no-taa`,
+`--no-ssgi` (no screen-space GI), `--display <n|off>` (open the window on display n, -1 = the last,
+or off screen, without taking the focus; also the `EMBER_DISPLAY` environment variable: handy for
+automated captures).
 
 Benchmarking GPU-driven rendering: `--stress 64` replaces the scene with a 64 x 64 block city
 (~9.9k draws; the Scene panel's Stress button loads a 48 x 48 one). `--gpu-times` logs each render

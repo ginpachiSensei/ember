@@ -18,6 +18,13 @@ struct WindowDesc {
     u32 width = 1280;
     u32 height = 720;
     bool resizable = true;
+    // Which display to open on: 0 = the primary, n = the n-th, negative counts from the end (-1 = the
+    // last one). Out of range: the primary. kOffscreen: just left of the whole desktop, out of sight
+    // (it still renders, so captures work). kAnyDisplay: wherever the OS puts it, focused.
+    // Any value but kAnyDisplay opens it without taking the keyboard focus.
+    static constexpr i32 kAnyDisplay = 0x7fffffff;
+    static constexpr i32 kOffscreen = 0x7ffffffe;
+    i32 display = kAnyDisplay;
 };
 
 enum class Key : u8 {

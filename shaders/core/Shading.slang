@@ -162,7 +162,45 @@ float3 localLights(FrameData frame, Surface s, float3 worldPos, float3 V, uint c
 // Image-based lighting
 // ---------------------------------------------------------------------------------------------
 
-float3 ambientLighting(FrameData frame, Surface s, float3 V)
+// Screen-space GI at a pixel (ssgi.slang): its half-resolution irradiance upsampled with depth
+// weights, so it doesn't bleed across edges. w = 0 where it has nothing (off, or no texel on this
+// surface nearby).
+float4 screenGi(FrameData frame, float2 pixel, float viewZ)
+{
+    if (frame.giTexture == NO_TEXTURE) {
+        return 0.0;
+    }
+    Texture2D<float4> gi = gTextures[NonUniformResourceIndex(frame.giTexture)];
+    uint width, height;
+    gi.GetDimensions(width, height);
+    float2 h = pixel * 0.5 - 0.5;
+    int2 base = int2(floor(h));
+    float2 f = h - float2(base);
+    float3 sum = 0.0;
+    float weight = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        int2 o = int2(k & 1, k >> 1);
+        int2 q = clamp(base + o, int2(0), int2(width, height) - 1);
+        float4 s = gi.Load(int3(q, 0));
+        float bilinear = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        float w = (bilinear + 1e-3) * exp(-abs(s.a - viewZ) / (0.03 * viewZ + 1e-3));
+        sum += s.rgb * w;
+        weight += w;
+    }
+    return weight > 1e-3 ? float4(sum / weight, 1.0) : 0.0;
+}
+
+float3 diffuseIrradiance(FrameData frame, Surface s, float4 gi, float materialAo)
+{
+    // With GI, SSAO stays on as short-range occlusion (contact detail that the half-resolution GI
+    // blurs away), as Lumen's short-range AO does.
+    return gi.w > 0.0 ? gi.rgb * s.occlusion
+                      : sampleCube(frame.irradianceMap, frame.clampSampler, s.normal, 0).rgb * s.occlusion * frame.iblIntensity;
+}
+
+// `gi`: screen-space GI irradiance (w = 1) replaces the irradiance map for the diffuse term.
+// Specular keeps the prefiltered environment. Both keep s.occlusion (texture * screen AO).
+float3 ambientLighting(FrameData frame, Surface s, float3 V, float4 gi, float materialAo)
 {
     float3 N = s.normal;
     float NoV = max(dot(N, V), 1e-4);
@@ -176,10 +214,9 @@ float3 ambientLighting(FrameData frame, Surface s, float3 V)
     float3 prefiltered = sampleCube(frame.prefilteredMap, frame.clampSampler, R, lod).rgb;
     float3 specular = prefiltered * (f0 * brdf.x + brdf.y);
 
-    float3 irradiance = sampleCube(frame.irradianceMap, frame.clampSampler, N, 0).rgb;
-    float3 diffuse = irradiance * s.baseColor * (1.0 - F) * (1.0 - s.metallic);
+    float3 diffuse = diffuseIrradiance(frame, s, gi, materialAo) * s.baseColor * (1.0 - F) * (1.0 - s.metallic);
 
-    return (diffuse + specular) * s.occlusion * frame.iblIntensity;
+    return diffuse + specular * s.occlusion * frame.iblIntensity;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -203,6 +240,10 @@ float3 idColor(uint id)
 // ---------------------------------------------------------------------------------------------
 // The whole surface
 // ---------------------------------------------------------------------------------------------
+
+// Debug view 15: the diffuse irradiance the surface gets (screen-space GI, or the irradiance map
+// and screen AO where GI has nothing), so the two can be compared.
+static const uint DEBUG_VIEW_GI = 15;
 
 // Debug view 13: a motion vector (uv units) as a color. Grey is still; red and green grow with
 // rightward and downward motion, 16 pixels per frame saturating.
@@ -248,7 +289,9 @@ float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
     s.metallic = saturate(mr.b * m.metallicFactor);
     s.roughness = clamp(mr.g * m.roughnessFactor, 0.03, 1.0);
     s.normal = N;
-    s.occlusion = lerp(1.0, occlusion, m.occlusionStrength) * ao;
+    float materialAo = lerp(1.0, occlusion, m.occlusionStrength);
+    s.occlusion = materialAo * ao;
+    float4 gi = p.screenAo ? screenGi(frame, p.pixel, viewZ) : 0.0; // screen data is the opaque surface's
     s.emissive = emissive;
 
     float3 V = normalize(frame.cameraPosition - p.worldPos);
@@ -260,7 +303,7 @@ float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
     uint cluster = clusterIndex(frame, p.pixel, viewZ);
     float3 color = evaluateLight(s, V, L, frame.sunColor * frame.sunIntensity * shadow);
     color += localLights(frame, s, p.worldPos, V, cluster, lightCount);
-    color += ambientLighting(frame, s, V);
+    color += ambientLighting(frame, s, V, gi, materialAo);
     color += s.emissive;
 
     float diffuseShade = 0.35 + 0.65 * saturate(dot(N, L) * 0.5 + 0.5);
@@ -278,6 +321,7 @@ float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
         break;
     }
     case 8: color = float3(ao); break;
+    case DEBUG_VIEW_GI: color = diffuseIrradiance(frame, s, gi, materialAo); break;
     case 9: color = lightCount == 0 ? float3(0.02) : heatmap(saturate(float(lightCount) / 16.0)); break;
     case 10: color = idColor(p.cluster) * diffuseShade; break;
     case 11: color = idColor(p.triangle) * diffuseShade; break;

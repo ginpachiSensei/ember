@@ -185,6 +185,9 @@ struct Pipelines {
     PipelineHandle viewDepth;
     PipelineHandle ssao;
     PipelineHandle ssaoBlur;
+    PipelineHandle ssgiTrace; // screen-space GI (ssgi.slang)
+    PipelineHandle ssgiTemporal;
+    PipelineHandle ssgiBlur;
     PipelineHandle taa;
     PipelineHandle bloomDown;
     PipelineHandle bloomUp;
@@ -210,7 +213,7 @@ struct Pipelines {
                           &iblIrradiance,   &iblPrefilter,    &iblBrdfLut,       &iblDownsample,    &cullLights,
                           &viewDepth,       &ssao,            &ssaoBlur,         &taa,              &bloomDown,
                           &bloomUp,         &exposure,        &resolve,          &transparent[0],   &transparent[1],
-                          &shadowTransparent, &skinning};
+                          &shadowTransparent, &skinning,  &ssgiTrace,       &ssgiTemporal,     &ssgiBlur};
     }
     auto meshShading()
     {
@@ -317,6 +320,9 @@ struct Renderer::Impl {
     // State carried from frame to frame.
     std::array<TextureHandle, 2> history; // TAA: last frame's output and this frame's, swapped each frame
     u32 historyIndex = 0;
+    // Screen-space GI's temporal accumulation (half resolution), swapped each frame like TAA's.
+    std::array<TextureHandle, 2> giHistory;
+    bool giHistoryValid = false;
     u32 historyWidth = 0;
     u32 historyHeight = 0;
     bool historyValid = false;
@@ -505,7 +511,7 @@ void Renderer::Impl::shutdown()
     device.destroyBuffer(swArgs);
     device.destroyBuffer(swPixels);
     for (TextureHandle texture : {whiteTexture, blackTexture, flatNormalTexture, environment, irradiance, prefiltered,
-                                  brdfLut, equirect, exposure, history[0], history[1]}) {
+                                  brdfLut, equirect, exposure, history[0], history[1], giHistory[0], giHistory[1]}) {
         device.destroyTexture(texture);
     }
     device.destroyBuffer(captureBuffer);
@@ -524,6 +530,15 @@ void Renderer::Impl::ensureHistory(u32 width, u32 height)
                                         .usage = TextureUsage::Sampled | TextureUsage::Storage,
                                         .debugName = "TAA history"});
     }
+    for (TextureHandle& texture : giHistory) {
+        device.destroyTexture(texture);
+        texture = device.createTexture({.width = (width + 1) / 2,
+                                        .height = (height + 1) / 2,
+                                        .format = kHdrFormat,
+                                        .usage = TextureUsage::Sampled | TextureUsage::Storage,
+                                        .debugName = "SSGI history"});
+    }
+    giHistoryValid = false;
     historyWidth = width;
     historyHeight = height;
     historyValid = false;
@@ -614,8 +629,9 @@ bool Renderer::Impl::createPipelines()
     const std::vector<u32>& hiz = shaders.get("hiz");
     const std::vector<u32>& resolve = shaders.get("material_resolve");
     const std::vector<u32>& skinning = shaders.get("skinning");
+    const std::vector<u32>& ssgi = shaders.get("ssgi");
     for (const std::vector<u32>* code : {&mesh, &sky, &tonemap, &ibl, &lighting, &ssao, &taa, &bloom, &exposureShader,
-                                         &cull, &hiz, &resolve, &skinning}) {
+                                         &cull, &hiz, &resolve, &skinning, &ssgi}) {
         if (code->empty()) {
             return false;
         }
@@ -799,6 +815,9 @@ bool Renderer::Impl::createPipelines()
     p.viewDepth = device.createComputePipeline({{ssao, "csViewDepth"}, "View depth"});
     p.ssao = device.createComputePipeline({{ssao, "csSsao"}, "SSAO"});
     p.ssaoBlur = device.createComputePipeline({{ssao, "csSsaoBlur"}, "SSAO blur"});
+    p.ssgiTrace = device.createComputePipeline({{ssgi, "csTrace"}, "SSGI trace"});
+    p.ssgiTemporal = device.createComputePipeline({{ssgi, "csTemporal"}, "SSGI temporal"});
+    p.ssgiBlur = device.createComputePipeline({{ssgi, "csBlur"}, "SSGI blur"});
     p.taa = device.createComputePipeline({{taa, "csTaa"}, "TAA"});
     p.bloomDown = device.createComputePipeline({{bloom, "csDownsample"}, "Bloom downsample"});
     p.bloomUp = device.createComputePipeline({{bloom, "csUpsample"}, "Bloom upsample"});
@@ -2274,6 +2293,80 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       });
     }
 
+    // Screen-space GI (ssgi.slang): rays through the view depth pick up last frame's lit color (the
+    // TAA history), so it needs TAA and a history. Half resolution; the shading upsamples it.
+    const RGTexture taaHistoryPrev =
+        settings.taa ? graph.importTexture("TAA history (last frame)", r.history[1 - r.historyIndex]) : RGTexture{};
+    RGTexture gi;
+    if (settings.ssgi && settings.taa && r.historyValid) {
+        const uvec2 giSize((width + 1) / 2, (height + 1) / 2);
+        const RGTexture giRaw = graph.createTexture("SSGI (noisy)", {.width = giSize.x, .height = giSize.y, .format = kHdrFormat});
+        const RGTexture giPrev = graph.importTexture("SSGI history (last frame)", r.giHistory[1 - r.historyIndex]);
+        const RGTexture giNext = graph.importTexture("SSGI history", r.giHistory[r.historyIndex]);
+        gi = graph.createTexture("SSGI", {.width = giSize.x, .height = giSize.y, .format = kHdrFormat});
+        gpu::SsgiPush base{};
+        base.frame = frameAddress;
+        base.sampler = clampSampler;
+        base.radius = settings.ssgiRadius;
+        base.thickness = settings.ssgiThickness;
+        base.size = giSize;
+        base.fullSize = size;
+        const u32 giHistoryFlag = r.giHistoryValid ? gpu::kSsgiHistory : 0u;
+        graph.addPass("SSGI trace", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(viewDepth);
+                          b.read(depth);
+                          b.read(taaHistoryPrev);
+                          b.read(prefiltered);
+                          b.write(giRaw);
+                      },
+                      [rp, base, viewDepth, depth, taaHistoryPrev, giRaw, giSize](RGContext& ctx) {
+                          gpu::SsgiPush push = base;
+                          push.viewDepth = ctx.sampledIndex(viewDepth);
+                          push.depth = ctx.sampledIndex(depth);
+                          push.history = ctx.sampledIndex(taaHistoryPrev);
+                          push.target = ctx.storageIndex(giRaw);
+                          push.flags = gpu::kSsgiHistory; // the TAA history is valid (checked above)
+                          ctx.cmd.bindPipeline(rp->pipelines.ssgiTrace);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(giSize.x), groups(giSize.y));
+                      });
+        graph.addPass("SSGI temporal", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(giRaw);
+                          b.read(depth);
+                          b.read(giPrev);
+                          b.write(giNext);
+                      },
+                      [rp, base, giRaw, depth, giPrev, giNext, giSize, giHistoryFlag](RGContext& ctx) {
+                          gpu::SsgiPush push = base;
+                          push.source = ctx.sampledIndex(giRaw);
+                          push.depth = ctx.sampledIndex(depth);
+                          push.history = ctx.sampledIndex(giPrev);
+                          push.target = ctx.storageIndex(giNext);
+                          push.flags = giHistoryFlag;
+                          ctx.cmd.bindPipeline(rp->pipelines.ssgiTemporal);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(giSize.x), groups(giSize.y));
+                      });
+        graph.addPass("SSGI blur", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(giNext);
+                          b.write(gi);
+                      },
+                      [rp, base, giNext, gi, giSize](RGContext& ctx) {
+                          gpu::SsgiPush push = base;
+                          push.source = ctx.sampledIndex(giNext);
+                          push.target = ctx.storageIndex(gi);
+                          ctx.cmd.bindPipeline(rp->pipelines.ssgiBlur);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(giSize.x), groups(giSize.y));
+                      });
+        r.giHistoryValid = true;
+    } else {
+        r.giHistoryValid = false;
+    }
+
     // Shadow cascades, all in one atlas (2x2 tiles).
     RGTexture shadowAtlas;
     graph.addPass("Shadow cascades", RGQueue::Graphics,
@@ -2328,6 +2421,9 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           if (ao.isValid()) {
                               b.read(ao);
                           }
+                          if (gi.isValid()) {
+                              b.read(gi);
+                          }
                           b.read(clusters);
                           b.read(lightBuffer);
                           b.read(irradiance);
@@ -2359,6 +2455,9 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           b.read(shadowAtlas);
                           if (ao.isValid()) {
                               b.read(ao);
+                          }
+                          if (gi.isValid()) {
+                              b.read(gi);
                           }
                           b.read(clusters);
                           b.read(lightBuffer);
@@ -2409,6 +2508,9 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           if (ao.isValid()) {
                               b.read(ao); // not sampled, but the frame data points at it
                           }
+                          if (gi.isValid()) {
+                              b.read(gi); // likewise
+                          }
                           b.read(clusters);
                           b.read(lightBuffer);
                           b.read(irradiance);
@@ -2445,7 +2547,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     // TAA: blend this frame into the history.
     RGTexture color = hdr;
     if (settings.taa) {
-        const RGTexture historyPrev = graph.importTexture("TAA history (last frame)", r.history[1 - r.historyIndex]);
+        const RGTexture historyPrev = taaHistoryPrev; // imported above (SSGI reads it too)
         const RGTexture historyNext = graph.importTexture("TAA history", r.history[r.historyIndex]);
         const u32 reset = r.historyValid ? 0u : 1u;
         graph.addPass("TAA", RGQueue::Graphics,
@@ -2666,6 +2768,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     frame.nearPlane = nearPlane;
     frame.shadowDistance = shadowDistance;
     frame.aoTexture = ao.isValid() ? device.bindlessIndex(graph.texture(ao)) : device.bindlessIndex(r.whiteTexture);
+    frame.giTexture = gi.isValid() ? device.bindlessIndex(graph.texture(gi)) : gpu::kNoTexture;
     frame.lights = device.deviceAddress(r.lightBuffers[slot]);
     frame.clusters = device.deviceAddress(graph.buffer(clusters));
     frame.lightCount = lightCount;

@@ -61,7 +61,7 @@ without them glass, foliage edges and characters can't render correctly.
       playback (`Animator`) ([design](design/skinning.md))
 
 ## Phase 7: Dynamic global illumination (Lumen core)
-- [ ] Screen-space GI
+- [x] Screen-space GI ([design](design/ssgi.md))
 - [ ] DDGI (ray-traced probe grid)
 - [ ] Global SDF + surface cache, hybrid screen/SDF/HW-RT tracing
 
