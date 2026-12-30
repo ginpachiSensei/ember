@@ -125,17 +125,18 @@ struct Draw {
     u64 meshlets; // this primitive's first meshlet
     u64 meshletVertices;
     u64 meshletTriangles;
-    vec4 sphere; // world space
+    u64 meshletLods; // asset::MeshletLod per meshlet, from this primitive's first
+    vec4 sphere;     // world space
     u32 materialIndex;
-    u32 meshletCount;
+    u32 meshletCount; // level 0 of the LOD DAG: the full-detail mesh
     u32 firstIndex;
     u32 indexCount;
     u32 firstVertex;
     u32 bin;
     f32 maxScale;
-    u32 pad;
+    u32 lodMeshletCount; // every level of the LOD DAG, level 0 first
 };
-static_assert(sizeof(Draw) == 224);
+static_assert(sizeof(Draw) == 232);
 
 inline constexpr u32 kCullViewOcclusion = 1;
 inline constexpr u32 kCullViewCone = 2;
@@ -152,8 +153,12 @@ struct CullView {
     vec2 hizSize;
     u32 hizSampler;
     u32 hizMips;
+    f32 lodScale; // camera: pixels per unit of error at distance 1, over the error threshold
+    u32 pad0;
+    u32 pad1;
+    u32 pad2;
 };
-static_assert(sizeof(CullView) == 192);
+static_assert(sizeof(CullView) == 208);
 
 struct TaskItem {
     u32 drawIndex;
@@ -179,6 +184,7 @@ inline constexpr u32 kDrawOcclusion = 1;
 inline constexpr u32 kDrawStats = 2;
 inline constexpr u32 kDrawMeshletCulling = 4;
 inline constexpr u32 kDrawVisibility = 8;
+inline constexpr u32 kDrawLod = 16;
 inline constexpr u32 kNoCascade = 0xffffffffu;
 
 struct DrawPush {
@@ -230,6 +236,7 @@ inline constexpr u32 kCullWriteVisibility = 8;
 inline constexpr u32 kCullOcclusion = 16;
 inline constexpr u32 kCullClearStats = 32;
 inline constexpr u32 kCullClearClusters = 64;
+inline constexpr u32 kCullLod = 128;
 
 struct CullPush {
     u64 draws;

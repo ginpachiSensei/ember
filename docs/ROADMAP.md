@@ -45,9 +45,18 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 
 ## Phase 6: Virtualized geometry (Nanite core)
 - [x] Visibility buffer + material resolve (mesh shader path; forward stays as the fallback)
-- [ ] Cluster LOD DAG (simplify + METIS grouping)
+- [x] Cluster LOD DAG (meshoptimizer partitioning + simplification, GPU cut in the task shader)
+      ([design](design/cluster-lod.md))
 - [ ] Compute software rasterizer for tiny triangles
 - [ ] Cluster page streaming
+
+## Content essentials (before Phase 7)
+Everyday content a game needs, which the UE5-feature phases skip. Worth doing before GI and VSM:
+without them glass, foliage edges and characters can't render correctly.
+- [ ] Transparency: a sorted forward pass for glTF blend materials after the resolve (lit with the
+      same clustered lights and shadows), plus TAA/motion-vector handling for transparent pixels
+- [ ] Skinning: glTF skins and joints in the cooker, GPU skinning (compute, before culling) feeding
+      the visibility buffer and shadows, with last frame's pose for motion vectors
 
 ## Phase 7: Dynamic global illumination (Lumen core)
 - [ ] Screen-space GI

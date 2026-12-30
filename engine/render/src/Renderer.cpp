@@ -79,7 +79,8 @@ struct GpuPrimitive {
     vec3 boundsMin; // object space, for culling
     vec3 boundsMax;
     u32 firstMeshlet;
-    u32 meshletCount;
+    u32 meshletCount;    // level 0 (full detail)
+    u32 lodMeshletCount; // every LOD level
 };
 
 struct GpuModel {
@@ -89,6 +90,7 @@ struct GpuModel {
     BufferHandle meshlets;
     BufferHandle meshletVertices;
     BufferHandle meshletTriangles;
+    BufferHandle meshletLods;
     std::vector<TextureHandle> textures;
     std::vector<GpuPrimitive> primitives;
     std::vector<asset::Mesh> meshes;
@@ -103,7 +105,7 @@ struct GpuModel {
 void destroyModelResources(Device& device, GpuModel& model)
 {
     for (BufferHandle buffer : {model.vertices, model.indices, model.materials, model.meshlets, model.meshletVertices,
-                                model.meshletTriangles}) {
+                                model.meshletTriangles, model.meshletLods}) {
         device.destroyBuffer(buffer);
     }
     for (TextureHandle texture : model.textures) {
@@ -116,6 +118,8 @@ struct DrawListInfo {
     u32 count = 0;
     u32 taskItems = 0; // task workgroups if every draw were visible: sum of ceil(meshlets / 32)
     u64 meshlets = 0;  // meshlets if every draw were visible
+    u32 lodTaskItems = 0; // the same over every LOD level (the task shaders pick the cut)
+    u64 lodMeshlets = 0;
 };
 
 // Pipelines per draw bin (gpu::kBin*), for one way of drawing (vertex or mesh shaders).
@@ -831,6 +835,7 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
         const u64 meshlets = device.deviceAddress(model->meshlets);
         const u64 meshletVertices = device.deviceAddress(model->meshletVertices);
         const u64 meshletTriangles = device.deviceAddress(model->meshletTriangles);
+        const u64 meshletLods = device.deviceAddress(model->meshletLods);
         for (const asset::Instance& node : model->instances) {
             const mat4 world = instance.transform * node.transform;
             const mat4 prevWorld = previous * node.transform;
@@ -853,6 +858,7 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                 d.meshlets = meshlets + u64(prim.firstMeshlet) * sizeof(asset::Meshlet);
                 d.meshletVertices = meshletVertices;
                 d.meshletTriangles = meshletTriangles;
+                d.meshletLods = meshletLods + u64(prim.firstMeshlet) * sizeof(asset::MeshletLod);
                 d.sphere = vec4(vec3(world * vec4(center, 1.0f)), radius);
                 d.materialIndex = prim.material;
                 d.meshletCount = prim.meshletCount;
@@ -863,9 +869,11 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                         : (flags & gpu::kMaterialDoubleSided) ? gpu::kBinDoubleSided
                                                               : gpu::kBinOpaque;
                 d.maxScale = maxScale;
-                d.pad = 0;
+                d.lodMeshletCount = prim.lodMeshletCount;
                 info.taskItems += (prim.meshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
                 info.meshlets += prim.meshletCount;
+                info.lodTaskItems += (prim.lodMeshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
+                info.lodMeshlets += prim.lodMeshletCount;
             }
         }
     }
@@ -891,6 +899,10 @@ void Renderer::Impl::writeCapture()
     }
     if (asset::writePng(capturePath, captureWidth, captureHeight, rgba.data())) {
         EMBER_LOG_INFO("Saved screenshot {}", capturePath.string());
+        // What the camera drew (read back from the GPU a frame slot ago), so captures can be compared.
+        const RenderStats& s = stats;
+        EMBER_LOG_INFO("Camera: {} draws ({} early, {} late), {} meshlets, {} triangles{}", s.draws, s.drawsEarly,
+                       s.drawsLate, s.meshletsDrawn, s.triangles, s.clusterLod ? " (cluster LOD)" : "");
     }
     capturePending = false;
     capturePath.clear();
@@ -959,10 +971,10 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
     bufferUploads.push_back({gpuModel.vertices, model.vertices.data(), vertexBytes});
     bufferUploads.push_back({gpuModel.indices, model.indices.data(), indexBytes});
 
-    // Meshlets: cooked models carry them; models built at runtime get them here.
+    // Meshlets and their LOD DAG: cooked models carry them; models built at runtime get them here.
     const asset::Model* meshletSource = &model;
     asset::Model built;
-    if (model.meshlets.empty()) {
+    if (model.meshlets.empty() || model.meshletLods.size() != model.meshlets.size()) {
         built.vertices = model.vertices;
         built.indices = model.indices;
         built.primitives = model.primitives;
@@ -981,6 +993,7 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
     gpuModel.meshlets = uploadArray(meshletSource->meshlets, "Model meshlets");
     gpuModel.meshletVertices = uploadArray(meshletSource->meshletVertices, "Model meshlet vertices");
     gpuModel.meshletTriangles = uploadArray(meshletSource->meshletTriangles, "Model meshlet triangles");
+    gpuModel.meshletLods = uploadArray(meshletSource->meshletLods, "Model meshlet LODs");
 
     // Textures: full mip chains so distant surfaces don't shimmer. Cooked images already carry them
     // (sRGB-correct); others get them built on the CPU here, since the transfer queue can't blit.
@@ -1058,7 +1071,7 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
 
     for (const asset::Primitive& p : meshletSource->primitives) {
         gpuModel.primitives.push_back({p.firstIndex, p.indexCount, p.firstVertex, p.material, p.boundsMin, p.boundsMax,
-                                       p.firstMeshlet, p.meshletCount});
+                                       p.firstMeshlet, p.meshletCount, p.lodMeshletCount});
     }
     gpuModel.meshes = model.meshes;
     gpuModel.instances = model.instances;
@@ -1215,18 +1228,24 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     // visible cluster list the ids point into).
     const bool visibilityBuffer = meshShaders && settings.visibilityBuffer;
     r.stats.visibilityBuffer = visibilityBuffer;
-    // Room for every meshlet of every draw: each is drawn at most once (early or late pass).
+    // Cluster LOD (needs mesh shaders: the task shaders pick the cut through each draw's DAG). Every
+    // level's meshlets are candidates, so lists and the cluster list are sized for all of them.
+    const bool clusterLod = meshShaders && settings.clusterLod;
+    r.stats.clusterLod = clusterLod;
+    const u64 candidateMeshlets = clusterLod ? drawInfo.lodMeshlets : drawInfo.meshlets;
+    const u32 candidateTaskItems = clusterLod ? drawInfo.lodTaskItems : drawInfo.taskItems;
+    // Room for every candidate meshlet of every draw: each is drawn at most once (early or late pass).
     u32 clusterCapacity = 0;
     if (visibilityBuffer) {
-        if (drawInfo.meshlets > gpu::kMaxVisibleClusters) {
+        if (candidateMeshlets > gpu::kMaxVisibleClusters) {
             EMBER_LOG_WARN("{} meshlets exceed the visibility buffer's {} cluster ids; some may not draw",
-                           drawInfo.meshlets, gpu::kMaxVisibleClusters);
+                           candidateMeshlets, gpu::kMaxVisibleClusters);
         }
-        clusterCapacity = static_cast<u32>(std::clamp<u64>(drawInfo.meshlets, 1, gpu::kMaxVisibleClusters));
+        clusterCapacity = static_cast<u32>(std::clamp<u64>(candidateMeshlets, 1, gpu::kMaxVisibleClusters));
         r.stats.clusterCapacity = clusterCapacity;
     }
     // Items per draw list: enough for every draw (or every task group) to land in the same list.
-    u32 listCapacity = std::max(1u, meshShaders ? drawInfo.taskItems : drawCount);
+    u32 listCapacity = std::max(1u, meshShaders ? candidateTaskItems : drawCount);
     if (meshShaders && listCapacity > kMaxTaskGroups) {
         EMBER_LOG_WARN("{} task groups exceed the dispatch limit; some meshes won't draw", listCapacity);
         listCapacity = kMaxTaskGroups;
@@ -1311,6 +1330,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         v.hizSize = vec2(static_cast<f32>(hizWidth), static_cast<f32>(hizHeight));
         v.hizSampler = device.bindlessIndex(r.minSampler);
         v.hizMips = hizMips;
+        // Cluster LOD: error e at distance d covers e / d * P11 * height / 2 pixels.
+        v.lodScale = projNoJitter[1][1] * static_cast<f32>(height) * 0.5f / std::max(settings.lodErrorPixels, 1e-3f);
         // hizTexture: set after the graph is compiled
         for (u32 c = 0; c < cascadeCount; ++c) {
             gpu::CullView& cv = cullViews[1 + c];
@@ -1469,7 +1490,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     cullBase.drawCount = drawCount;
     cullBase.capacity = listCapacity;
     cullBase.clusterCapacity = clusterCapacity;
-    cullBase.flags = (meshShaders ? gpu::kCullMeshTasks : 0u) | (settings.frustumCulling ? gpu::kCullFrustum : 0u);
+    cullBase.flags = (meshShaders ? gpu::kCullMeshTasks : 0u) | (settings.frustumCulling ? gpu::kCullFrustum : 0u) |
+                     (clusterLod ? gpu::kCullLod : 0u);
 
     gpu::DrawPush drawBase{};
     drawBase.frame = frameAddress;
@@ -1477,7 +1499,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     drawBase.views = viewsAddress;
     drawBase.view = 0;
     drawBase.cascade = gpu::kNoCascade;
-    const u32 meshletFlags = settings.meshletCulling ? gpu::kDrawMeshletCulling : 0u;
+    // Every task shader pass: camera (visibility, or depth prepass + main), and the shadow cascades.
+    const u32 meshletFlags = (settings.meshletCulling ? gpu::kDrawMeshletCulling : 0u) | (clusterLod ? gpu::kDrawLod : 0u);
     const ResourceState itemState = meshShaders ? ResourceState::ShaderRead : ResourceState::IndirectArgument;
 
     // Camera depth from one set of lists, or depth + triangle ids (visibility buffer).

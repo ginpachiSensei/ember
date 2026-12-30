@@ -7,10 +7,10 @@ using namespace ember::runtime;
 
 TEST_CASE("engine flags fill the desc; the rest goes to the app in order")
 {
-    const char* argv[] = {"app.exe", "--stress", "64",  "--capture", "out.png",       "--frames",
-                          "300",     "--hdr",    "--view", "11",     "--no-occlusion", "--no-vsync"};
+    const char* argv[] = {"app.exe", "--stress", "64",  "--capture", "out.png",       "--frames",    "300", "--hdr",
+                          "--view",  "11",       "--no-occlusion", "--no-vsync", "--lod-error", "4.5"};
     EngineDesc desc;
-    const std::vector<std::string> rest = parseEngineArgs(12, argv, desc);
+    const std::vector<std::string> rest = parseEngineArgs(14, argv, desc);
 
     CHECK(rest == std::vector<std::string>{"--stress", "64", "--hdr"});
     CHECK(desc.capture.enabled());
@@ -19,7 +19,9 @@ TEST_CASE("engine flags fill the desc; the rest goes to the app in order")
     CHECK(desc.render.debugView == render::DebugView::Triangles);
     CHECK_FALSE(desc.render.occlusionCulling);
     CHECK_FALSE(desc.vsync);
+    CHECK(desc.render.lodErrorPixels == 4.5f);
     CHECK(desc.render.meshShaders); // untouched flags keep their defaults
+    CHECK(desc.render.clusterLod);
     CHECK(desc.validation);
 }
 

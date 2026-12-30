@@ -65,7 +65,9 @@ struct Primitive {
     vec3 boundsMin{0.0f}; // object space
     vec3 boundsMax{0.0f};
     u32 firstMeshlet = 0; // the same triangles, split into meshlets (see buildMeshlets)
-    u32 meshletCount = 0;
+    u32 meshletCount = 0;    // level 0 of the cluster LOD DAG: the full-detail mesh
+    u32 lodMeshletCount = 0; // every level, level 0 first (== meshletCount when there is no DAG)
+    u32 lodLevels = 0;       // levels in the DAG (1 = full detail only)
 };
 
 // Meshlets: small clusters of a primitive's triangles, the unit that GPU culling and mesh shaders
@@ -86,6 +88,27 @@ struct Meshlet {
     u32 triangleCount;
 };
 static_assert(sizeof(Meshlet) == 48);
+
+// Where a meshlet sits in its primitive's cluster LOD DAG (see buildMeshlets), one per meshlet.
+// Each meshlet was made by simplifying a group of finer meshlets (its "self" group; level 0 has
+// none), and is itself merged with its neighbors into a group that is simplified to make the next
+// level (its "parent" group). A meshlet is drawn when its self error is small enough on screen and
+// its parent's is not. Errors are object-space distances; each group's sphere contains its
+// children's spheres and its error is at least theirs, so the projected error only grows towards
+// the roots.
+struct MeshletLod {
+    vec3 center; // self group's bounds (level 0: the meshlet's own sphere)
+    f32 radius;
+    vec3 parentCenter; // parent group's bounds
+    f32 parentRadius;
+    f32 error;       // self group's simplification error (0 at level 0)
+    f32 parentError; // kLodRootError at the roots: nothing coarser replaces them
+    u32 level;       // 0 = full detail
+    u32 pad;
+};
+static_assert(sizeof(MeshletLod) == 48);
+
+inline constexpr f32 kLodRootError = 3.402823466e38f; // FLT_MAX
 
 struct Mesh {
     u32 firstPrimitive = 0;
@@ -113,6 +136,7 @@ struct Model {
     AssetVector<Meshlet> meshlets;
     AssetVector<u32> meshletVertices; // per meshlet: indices into `vertices` (firstVertex already added)
     AssetVector<u8> meshletTriangles; // per meshlet: 3 bytes per triangle, indices into its own vertex list
+    AssetVector<MeshletLod> meshletLods; // per meshlet: its place in the cluster LOD DAG
 
     // World-space bounds over all instances.
     vec3 boundsMin() const;
@@ -134,8 +158,10 @@ std::optional<HdrImage> loadHdr(const std::filesystem::path& path);
 // Writes tightly packed RGBA8 pixels as a PNG. Returns false (and logs) on failure.
 bool writePng(const std::filesystem::path& path, u32 width, u32 height, const u8* rgba);
 
-// Splits every primitive into meshlets (meshoptimizer) and fills Model::meshlets and friends.
-// The cooker does this offline; models made at runtime (procedural shapes) need it before upload.
+// Splits every primitive into meshlets (meshoptimizer) and fills Model::meshlets and friends,
+// then builds the cluster LOD DAG on top of them: coarser and coarser meshlets made by grouping
+// and simplifying the previous level's (see MeshletLod). The cooker does this offline; models made
+// at runtime (procedural shapes) need it before upload.
 void buildMeshlets(Model& model);
 
 // --- Procedural shapes (test scenes) ---------------------------------------------------------

@@ -1,0 +1,332 @@
+// The cluster LOD DAG (buildMeshlets, see MeshletLod): its shape, the invariants the GPU's cut test
+// relies on, and the property that matters on screen: whatever cut the camera picks, the drawn
+// meshlets form a surface without cracks or holes.
+
+#include "ember/asset/Cooked.h"
+#include "ember/asset/Model.h"
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <vector>
+
+using namespace ember;
+using namespace ember::asset;
+
+namespace {
+
+constexpr f32 kNear = 0.01f;
+
+Model makeSphere(u32 segments, u32 rings)
+{
+    Model model;
+    addSphereMesh(model, addMaterial(model, {}), 1.0f, segments, rings);
+    buildMeshlets(model);
+    return model;
+}
+
+// An open mesh: an n x n grid over [0, 1]^2 in XZ with bumpy heights, so it has something to
+// simplify and a border that must stay where it is.
+Model makeTerrain(u32 n)
+{
+    Model model;
+    const u32 material = addMaterial(model, {});
+    const u32 firstVertex = static_cast<u32>(model.vertices.size());
+    for (u32 z = 0; z <= n; ++z) {
+        for (u32 x = 0; x <= n; ++x) {
+            const f32 u = static_cast<f32>(x) / static_cast<f32>(n);
+            const f32 v = static_cast<f32>(z) / static_cast<f32>(n);
+            const f32 h = 0.05f * std::sin(u * 9.0f) * std::cos(v * 7.0f);
+            model.vertices.push_back({vec3(u, h, v), vec3(0, 1, 0), vec2(u, v)});
+        }
+    }
+    const u32 firstIndex = static_cast<u32>(model.indices.size());
+    for (u32 z = 0; z < n; ++z) {
+        for (u32 x = 0; x < n; ++x) {
+            const u32 a = z * (n + 1) + x;
+            const u32 b = a + n + 1;
+            model.indices.insert(model.indices.end(), {a, b, a + 1, a + 1, b, b + 1});
+        }
+    }
+    Primitive prim;
+    prim.firstIndex = firstIndex;
+    prim.indexCount = static_cast<u32>(model.indices.size()) - firstIndex;
+    prim.firstVertex = firstVertex;
+    prim.material = material;
+    prim.boundsMin = vec3(0.0f, -0.05f, 0.0f);
+    prim.boundsMax = vec3(1.0f, 0.05f, 1.0f);
+    model.primitives.push_back(prim);
+    model.meshes.push_back({0, 1, "Terrain"});
+    buildMeshlets(model);
+    return model;
+}
+
+// The GPU's test (Common.slang): a (sphere, error) pair is fine when its error, projected from the
+// sphere's nearest point, stays under the threshold. `scale` = pixels per unit at distance 1 /
+// threshold in pixels.
+bool acceptable(vec3 center, f32 radius, f32 error, vec3 eye, f32 scale)
+{
+    const f32 distance = std::max(glm::length(center - eye) - radius, kNear);
+    return error * scale <= distance;
+}
+
+bool inCut(const MeshletLod& lod, vec3 eye, f32 scale)
+{
+    return acceptable(lod.center, lod.radius, lod.error, eye, scale) &&
+           !acceptable(lod.parentCenter, lod.parentRadius, lod.parentError, eye, scale);
+}
+
+using Triangle = std::array<vec3, 3>;
+
+std::vector<Triangle> cutTriangles(const Model& model, const Primitive& prim, vec3 eye, f32 scale, std::set<u32>* levels = nullptr)
+{
+    std::vector<Triangle> triangles;
+    for (u32 i = prim.firstMeshlet; i < prim.firstMeshlet + prim.lodMeshletCount; ++i) {
+        if (!inCut(model.meshletLods[i], eye, scale)) {
+            continue;
+        }
+        if (levels) {
+            levels->insert(model.meshletLods[i].level);
+        }
+        const Meshlet& m = model.meshlets[i];
+        for (u32 t = 0; t < m.triangleCount; ++t) {
+            Triangle tri;
+            for (u32 k = 0; k < 3; ++k) {
+                const u8 local = model.meshletTriangles[m.triangleOffset + t * 3 + k];
+                tri[k] = model.vertices[model.meshletVertices[m.vertexOffset + local]].position;
+            }
+            triangles.push_back(tri);
+        }
+    }
+    return triangles;
+}
+
+std::vector<Triangle> levelTriangles(const Model& model, const Primitive& prim, u32 level)
+{
+    std::vector<Triangle> triangles;
+    for (u32 i = prim.firstMeshlet; i < prim.firstMeshlet + prim.lodMeshletCount; ++i) {
+        if (model.meshletLods[i].level != level) {
+            continue;
+        }
+        const Meshlet& m = model.meshlets[i];
+        for (u32 t = 0; t < m.triangleCount; ++t) {
+            Triangle tri;
+            for (u32 k = 0; k < 3; ++k) {
+                tri[k] = model.vertices[model.meshletVertices[m.vertexOffset + model.meshletTriangles[m.triangleOffset + t * 3 + k]]].position;
+            }
+            triangles.push_back(tri);
+        }
+    }
+    return triangles;
+}
+
+// How many triangles use each edge, compared by position (UV seams split vertices). On a closed
+// surface every edge has exactly two: a crack between two levels leaves edges with one, and a
+// region drawn twice (two levels overlapping) gives its edges three or four. Degenerate triangles
+// (the UV sphere's poles) cover no surface and are skipped.
+using Edge = std::pair<std::array<f32, 3>, std::array<f32, 3>>;
+
+std::map<Edge, u32> edgeUse(const std::vector<Triangle>& triangles)
+{
+    std::map<Edge, u32> counts;
+    for (const Triangle& t : triangles) {
+        if (t[0] == t[1] || t[1] == t[2] || t[2] == t[0]) {
+            continue;
+        }
+        for (u32 k = 0; k < 3; ++k) {
+            std::array<f32, 3> a{t[k].x, t[k].y, t[k].z};
+            std::array<f32, 3> b{t[(k + 1) % 3].x, t[(k + 1) % 3].y, t[(k + 1) % 3].z};
+            if (b < a) {
+                std::swap(a, b);
+            }
+            ++counts[{a, b}];
+        }
+    }
+    return counts;
+}
+
+// Edges not used by exactly two triangles.
+std::vector<std::pair<Edge, u32>> badEdges(const std::vector<Triangle>& triangles)
+{
+    std::vector<std::pair<Edge, u32>> bad;
+    for (const auto& [edge, count] : edgeUse(triangles)) {
+        if (count != 2) {
+            bad.push_back({edge, count});
+        }
+    }
+    return bad;
+}
+
+f32 area(const std::vector<Triangle>& triangles)
+{
+    f32 sum = 0.0f;
+    for (const Triangle& t : triangles) {
+        sum += 0.5f * glm::length(glm::cross(t[1] - t[0], t[2] - t[0]));
+    }
+    return sum;
+}
+
+} // namespace
+
+TEST_CASE("The LOD DAG: level 0 first, then coarser levels with fewer and fewer triangles")
+{
+    const Model model = makeSphere(128, 96); // 24.6k triangles
+    REQUIRE(model.primitives.size() == 1);
+    const Primitive& prim = model.primitives[0];
+    REQUIRE(model.meshletLods.size() == model.meshlets.size());
+    CHECK(prim.lodMeshletCount > prim.meshletCount);
+    CHECK(prim.lodLevels >= 4);
+
+    std::vector<u32> trianglesPerLevel(prim.lodLevels, 0);
+    u32 previousLevel = 0;
+    for (u32 i = 0; i < prim.lodMeshletCount; ++i) {
+        const MeshletLod& lod = model.meshletLods[prim.firstMeshlet + i];
+        CHECK((i < prim.meshletCount) == (lod.level == 0)); // level 0 is the first meshletCount meshlets
+        CHECK(lod.level >= previousLevel);                  // then the levels in order
+        REQUIRE(lod.level < prim.lodLevels);
+        previousLevel = lod.level;
+        trianglesPerLevel[lod.level] += model.meshlets[prim.firstMeshlet + i].triangleCount;
+    }
+    CHECK(trianglesPerLevel[0] == prim.indexCount / 3);
+    for (u32 level = 1; level < prim.lodLevels; ++level) {
+        CHECK(trianglesPerLevel[level] < trianglesPerLevel[level - 1]);
+    }
+    CHECK(trianglesPerLevel.back() * 10 < trianglesPerLevel[0]);
+}
+
+TEST_CASE("LOD errors and spheres never shrink toward the roots")
+{
+    const Model model = makeSphere(128, 96);
+    u32 roots = 0;
+    for (usize i = 0; i < model.meshlets.size(); ++i) {
+        const MeshletLod& lod = model.meshletLods[i];
+        const Meshlet& m = model.meshlets[i];
+        if (lod.level == 0) {
+            CHECK(lod.error == 0.0f);
+        }
+        CHECK(lod.error >= 0.0f);
+        // The self sphere holds the meshlet (it holds every finer meshlet it was made from).
+        for (u32 v = 0; v < m.vertexCount; ++v) {
+            const vec3 p = model.vertices[model.meshletVertices[m.vertexOffset + v]].position;
+            CHECK(glm::length(p - lod.center) <= lod.radius * 1.0001f + 1e-5f);
+        }
+        if (lod.parentError == kLodRootError) {
+            ++roots;
+            continue;
+        }
+        CHECK(lod.error <= lod.parentError);
+        CHECK(glm::length(lod.center - lod.parentCenter) + lod.radius <= lod.parentRadius);
+    }
+    CHECK(roots >= 1);
+}
+
+TEST_CASE("Every cut through the DAG is watertight and covers the whole surface")
+{
+    const Model model = makeSphere(128, 96);
+    const Primitive& prim = model.primitives[0];
+    const std::vector<Triangle> full = levelTriangles(model, prim, 0);
+    REQUIRE(badEdges(full).empty()); // the sphere is closed
+    const f32 fullArea = area(full);
+
+    // Eyes near and far, on and off axis; thresholds from very fine to very coarse. A close eye
+    // with a mid threshold gives cuts that mix several levels, which is where cracks would be.
+    const vec3 eyes[] = {vec3(0, 0, 1.3f), vec3(2, 1, 0), vec3(0.5f, -3, 0.5f), vec3(10, 10, 10), vec3(60, 0, 0)};
+    const f32 scales[] = {1e6f, 3e4f, 3e3f, 300.0f, 30.0f, 1.0f};
+    u32 mixedCuts = 0;
+    usize previousCount = 0;
+    for (const vec3& eye : eyes) {
+        previousCount = full.size() + 1;
+        for (f32 scale : scales) {
+            std::set<u32> levels;
+            const std::vector<Triangle> cut = cutTriangles(model, prim, eye, scale, &levels);
+            CAPTURE(eye.x);
+            CAPTURE(eye.y);
+            CAPTURE(eye.z);
+            CAPTURE(scale);
+            CHECK(badEdges(cut).empty());
+            // Coarse levels lose a little area (the 94-triangle root level of this sphere, 8%); a
+            // missing piece would lose more, and overlapping levels would add some.
+            CHECK(area(cut) > fullArea * 0.9f);
+            CHECK(area(cut) <= fullArea * 1.0001f);
+            CHECK(cut.size() <= previousCount); // a coarser threshold never draws more
+            previousCount = cut.size();
+            mixedCuts += levels.size() > 1 ? 1 : 0;
+        }
+    }
+    CHECK(mixedCuts >= 5);
+    // The finest threshold draws level 0 exactly, the coarsest the roots only.
+    CHECK(cutTriangles(model, prim, eyes[0], 1e30f).size() == full.size());
+    std::set<u32> coarsest;
+    cutTriangles(model, prim, eyes[0], 1e-30f, &coarsest); // (not 0: FLT_MAX * 0 would accept the roots' parents)
+    CHECK(coarsest.size() >= 1);
+    CHECK(*coarsest.begin() > 0);
+}
+
+TEST_CASE("A cut through an open mesh's DAG only has open edges on the mesh's border")
+{
+    const Model model = makeTerrain(96); // 18.4k triangles
+    const Primitive& prim = model.primitives[0];
+    CHECK(prim.lodLevels >= 3);
+    auto onBorder = [](const std::array<f32, 3>& p) { return p[0] == 0.0f || p[0] == 1.0f || p[2] == 0.0f || p[2] == 1.0f; };
+    // Eyes just above the surface, so the distance (and the level) varies a lot across it.
+    const vec3 eyes[] = {vec3(0.5f, 0.06f, 0.5f), vec3(0.02f, 0.06f, 0.02f), vec3(0.1f, 0.1f, 0.9f), vec3(-1, 1, -1)};
+    const f32 scales[] = {3e4f, 3e3f, 300.0f, 30.0f};
+    u32 mixedCuts = 0;
+    for (const vec3& eye : eyes) {
+        for (f32 scale : scales) {
+            std::set<u32> levels;
+            const std::vector<Triangle> cut = cutTriangles(model, prim, eye, scale, &levels);
+            REQUIRE(!cut.empty());
+            for (const auto& [edge, count] : badEdges(cut)) {
+                CHECK(count == 1);
+                CHECK((onBorder(edge.first) && onBorder(edge.second)));
+            }
+            CHECK(area(cut) > 0.99f); // a bumpy unit square: a little more than 1
+            CHECK(area(cut) <= area(levelTriangles(model, prim, 0)) * 1.0001f);
+            mixedCuts += levels.size() > 1 ? 1 : 0;
+        }
+    }
+    CHECK(mixedCuts >= 4);
+}
+
+TEST_CASE("A primitive that fits in one meshlet has no coarser levels")
+{
+    Model model;
+    addCubeMesh(model, addMaterial(model, {}), 0.5f);
+    buildMeshlets(model);
+    const Primitive& prim = model.primitives[0];
+    CHECK(prim.meshletCount == 1);
+    CHECK(prim.lodMeshletCount == 1);
+    CHECK(prim.lodLevels == 1);
+    CHECK(model.meshletLods[0].parentError == kLodRootError);
+    CHECK(inCut(model.meshletLods[0], vec3(0, 0, 5), 1e6f));
+}
+
+TEST_CASE("The DAG survives a cooked model round trip")
+{
+    const Model model = makeSphere(64, 48);
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "ember_lod_test.emodel";
+    REQUIRE(writeCookedModel(path, model));
+    const std::optional<Model> loaded = readCookedModel(path);
+    std::filesystem::remove(path);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->meshletLods.size() == model.meshletLods.size());
+    for (usize i = 0; i < model.meshletLods.size(); ++i) {
+        const MeshletLod& a = model.meshletLods[i];
+        const MeshletLod& b = loaded->meshletLods[i];
+        CHECK(a.center == b.center);
+        CHECK(a.radius == b.radius);
+        CHECK(a.parentCenter == b.parentCenter);
+        CHECK(a.parentRadius == b.parentRadius);
+        CHECK(a.error == b.error);
+        CHECK(a.parentError == b.parentError);
+        CHECK(a.level == b.level);
+    }
+    CHECK(loaded->primitives[0].lodMeshletCount == model.primitives[0].lodMeshletCount);
+    CHECK(loaded->primitives[0].lodLevels == model.primitives[0].lodLevels);
+}

@@ -81,6 +81,7 @@ enum class DebugView : u32 {
     LightComplexity, // lights per cluster
     Meshlets,        // a color per meshlet (mesh shaders) or per draw (indirect draws)
     Triangles,       // a color per triangle (visibility buffer; forward shows meshlets)
+    LodLevels,       // a color per cluster LOD level (grey = full detail)
 };
 
 struct RenderSettings {
@@ -119,6 +120,10 @@ struct RenderSettings {
     // Visibility buffer (needs mesh shaders): one geometry pass writes depth + a triangle id per
     // pixel, then a compute pass shades each pixel once. Off: depth prepass + forward main pass.
     bool visibilityBuffer = true;
+    // Cluster LOD (needs mesh shaders): each meshlet is drawn at the coarsest level of its model's
+    // LOD DAG whose error stays under lodErrorPixels on screen. Off: always full detail.
+    bool clusterLod = true;
+    f32 lodErrorPixels = 1.0f;
 
     // Light culling, shadow culling and SSAO run on the compute queue, overlapping graphics work.
     // Off: they run on the graphics queue, which makes per-pass GPU times add up (no overlap).
@@ -134,6 +139,7 @@ struct RenderStats {
     u32 environmentBakes = 0; // image-based lighting bakes since start (async compute)
     bool meshShaders = false; // which path drew the frame
     bool visibilityBuffer = false;
+    bool clusterLod = false;
     u32 clusterCapacity = 0;  // visibility buffer: room in the visible cluster list (every meshlet of every draw)
 
     // GPU culling results, read back from the GPU (so a couple of frames old). Camera only.

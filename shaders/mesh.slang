@@ -49,6 +49,7 @@ MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
     p.pixel = input.position.xy;
     p.cluster = input.cluster;
     p.triangle = input.cluster; // no triangle ids here: the Triangles view shows meshlets
+    p.lodLevel = input.lodLevel;
 
     if ((m.flags & MATERIAL_ALPHA_MASK) != 0 &&
         sampleMaterial(m.baseColorTexture, frame.linearSampler, p).a * m.baseColorFactor.a < m.alphaCutoff) {

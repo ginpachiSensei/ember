@@ -125,6 +125,19 @@ struct Meshlet {
     uint triangleCount;
 };
 
+// A meshlet's place in its primitive's cluster LOD DAG (see asset::MeshletLod): the bounds and
+// error of the group it was simplified from (self) and of the group it is merged into (parent).
+struct MeshletLod {
+    float3 center;
+    float radius;
+    float3 parentCenter;
+    float parentRadius;
+    float error;       // object space; 0 at level 0
+    float parentError; // FLT_MAX at the roots
+    uint level;        // 0 = full detail
+    uint pad;
+};
+
 // Which pipeline draws a draw (they differ in culling and alpha testing).
 static const uint BIN_OPAQUE = 0;       // back faces culled
 static const uint BIN_DOUBLE_SIDED = 1;
@@ -143,15 +156,16 @@ struct Draw {
     Meshlet* meshlets;        // this primitive's first meshlet
     uint* meshletVertices;
     uint* meshletTriangles;   // bytes, 4 per uint
+    MeshletLod* meshletLods;  // one per meshlet
     float4 sphere;            // world-space bounding sphere
     uint materialIndex;
-    uint meshletCount;
+    uint meshletCount;        // level 0 of the LOD DAG: the full-detail mesh
     uint firstIndex;
     uint indexCount;
     uint firstVertex;
     uint bin;
     float maxScale;           // largest axis scale of `model` (scales meshlet spheres)
-    uint pad;
+    uint lodMeshletCount;     // every level of the LOD DAG, level 0 first
 };
 
 static const uint CULL_VIEW_OCCLUSION = 1; // test against the Hi-Z pyramid (camera only)
@@ -170,6 +184,10 @@ struct CullView {
     float2 hizSize;   // its mip 0 size
     uint hizSampler;  // min-reduction sampler
     uint hizMips;
+    float lodScale;   // camera: pixels per unit of error at distance 1, over the error threshold
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
 // Work for one task shader workgroup: up to 32 meshlets of one draw.
@@ -199,6 +217,7 @@ static const uint DRAW_OCCLUSION = 1;      // task shader: test meshlets against
 static const uint DRAW_STATS = 2;          // count meshlets/triangles into CullStats
 static const uint DRAW_MESHLET_CULLING = 4; // task shader: cull meshlets at all
 static const uint DRAW_VISIBILITY = 8;     // task shader: append the meshlets it keeps to the visible cluster list
+static const uint DRAW_LOD = 16;           // task shader: consider every LOD level, keep the meshlets in the camera's cut
 static const uint NO_CASCADE = 0xffffffff;
 
 // Push constants for mesh draws (depth, shadow, main and visibility passes).
@@ -270,6 +289,36 @@ uint3 meshletTriangle(Draw draw, Meshlet m, uint triangle)
 Vertex meshletVertex(Draw draw, Meshlet m, uint localIndex)
 {
     return draw.vertices[draw.meshletVertices[m.vertexOffset + localIndex]];
+}
+
+// Cluster LOD: is a (sphere, error) pair, given in the draw's object space, fine for the camera,
+// i.e. does its error, seen from the sphere's nearest point, project to at most the threshold?
+// (lodScale already divides by the threshold.)
+bool lodAcceptable(CullView camera, Draw draw, float3 center, float radius, float error)
+{
+    precise float3 c = mul(draw.model, float4(center, 1.0)).xyz;
+    precise float distance = max(length(c - camera.eye) - radius * draw.maxScale, camera.nearPlane);
+    precise float projected = error * draw.maxScale * camera.lodScale;
+    return projected <= distance;
+}
+
+// The cut through the DAG: a meshlet is drawn when it is fine and what replaces it is not. The
+// projected error only grows towards the roots, so exactly one meshlet on every path is drawn.
+//
+// A meshlet's parent test and the self test of the meshlets that replace its group run on the same
+// numbers, in different threads, and must agree bit for bit, or both get drawn (overlap) or
+// neither (a hole). So both tests run through one loop body: the same instructions, whatever the
+// compiler fuses or reorders (`precise` alone doesn't reach every operation).
+bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
+{
+    bool acceptable[2];
+    [loop]
+    for (uint k = 0; k < 2; ++k) {
+        float4 sphere = k == 0 ? float4(lod.center, lod.radius) : float4(lod.parentCenter, lod.parentRadius);
+        float error = k == 0 ? lod.error : lod.parentError;
+        acceptable[k] = lodAcceptable(camera, draw, sphere.xyz, sphere.w, error);
+    }
+    return acceptable[0] && !acceptable[1];
 }
 
 // Bounding sphere vs. the view's planes.

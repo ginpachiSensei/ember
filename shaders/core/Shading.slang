@@ -22,6 +22,7 @@ struct ShadingPoint {
     float2 pixel;  // pixel center, in pixels
     uint cluster;  // debug views: an id per meshlet (or per draw)
     uint triangle; // debug views: an id per triangle (or per meshlet)
+    uint lodLevel; // debug views: the meshlet's level in the LOD DAG (0 = full detail)
 };
 
 float4 sampleMaterial(uint texture, uint sampler, ShadingPoint p)
@@ -259,6 +260,13 @@ float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
     case 9: color = lightCount == 0 ? float3(0.02) : heatmap(saturate(float(lightCount) / 16.0)); break;
     case 10: color = idColor(p.cluster) * diffuseShade; break;
     case 11: color = idColor(p.triangle) * diffuseShade; break;
+    case 12: {
+        // A color per LOD level (0 = full detail = grey), a little brighter or darker per meshlet.
+        const float3 levels[8] = {float3(0.55), float3(0.2, 0.45, 1), float3(0.2, 0.85, 0.85), float3(0.3, 0.9, 0.3),
+                                  float3(0.95, 0.9, 0.25), float3(1, 0.55, 0.15), float3(1, 0.25, 0.25), float3(0.85, 0.3, 1)};
+        color = levels[min(p.lodLevel, 7u)] * (0.75 + 0.25 * idColor(p.cluster).g) * diffuseShade;
+        break;
+    }
     default: break;
     }
     return color;

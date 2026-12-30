@@ -158,6 +158,32 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     payoff comes with dense geometry: tiny triangles make the forward pass shade 2x2 quads that
     are mostly empty, while the resolve shades each pixel once. That is the case the cluster LOD
     DAG and the software rasterizer are for, and both will feed this same cluster list and id format.
+- **Cluster LOD** (Phase 6; [design](design/cluster-lod.md)). Each primitive's meshlets are the
+  bottom level of a DAG built by the cooker (meshoptimizer 1.3): group ~16 meshlets
+  (`meshopt_partitionClusters`), lock the vertices they share with other groups, simplify the group
+  to half (`meshopt_simplifyWithAttributes`, positions + normals + UVs, collapses may cross UV
+  seams), split the result into new meshlets, repeat. Simplification never adds vertices, so every
+  level uses the primitive's original vertex buffer. The Damaged Helmet goes from 15.5k triangles
+  to 29 in 10 levels.
+  - Each meshlet stores (`MeshletLod`) the sphere and error of the group it was simplified from
+    (*self*) and of the group it is merged into (*parent*). Group errors are at least their
+    children's and group spheres contain theirs, so the error seen on screen only grows toward
+    the roots.
+  - *The cut*: with `DRAW_LOD`, the task shader considers every level of a draw and keeps a meshlet
+    when its self error projects under `lodErrorPixels` (default 1) and its parent's doesn't, then
+    culls it as before. A meshlet's parent pair is the same numbers as the self pair of what
+    replaces its group, and both tests run through one loop body, so two sides of every decision
+    always agree: no holes, no overlap. Unit tests check this on the CPU: every cut through a closed
+    mesh's DAG uses each edge exactly twice (and they fail if the group borders aren't locked).
+  - The cut always uses the camera's view, shadow passes included. The indirect-draw path draws
+    level 0. `--no-lod`, `--lod-error <px>`; debug view 12 colors levels.
+  - *At scale* (`--stress 64`, Release, RTX 4060): the camera draws 36.9k triangles instead of 476k;
+    the visibility pass goes from 0.14 to 0.055 ms and the shadow cascades from 1.62 to 0.41 ms
+    (sum of passes 4.28 to 3.66 ms; the GPU clocks down on the lighter frame, as SSAO, which doesn't
+    depend on geometry, shows by getting 1.3x slower). At 1 px, captures differ from full detail
+    only along silhouettes and in faint shading.
+  - Not yet: the flat test launches task workgroups for every level of every visible draw; a
+    hierarchy over groups (Nanite's BVH traversal) would skip whole subtrees.
 - **GPU-driven drawing** (Phase 5). The CPU writes one `gpu::Draw` per primitive instance (transforms,
   this frame's and last frame's, buffer addresses, world bounding sphere, bin) and does no culling.
   - *Culling* (`cull.slang`) tests every draw against every view (camera, each cascade) and appends
@@ -256,8 +282,8 @@ Fixed timestep for simulation, variable for rendering. Sync points: *extract* an
 
 ```
 content/ (glb/gltf/hdr + .meta Guid) -> ember_cooker -> build/cooked/<guid>.emodel|.eenv + manifest.json -> AssetManager
-                                          (mip chains, meshlets now;     (skips sources whose content     (loads on worker threads,
-                                           LODs, BC7 later)               hash didn't change)              ref counts, hot reload)
+                                          (mip chains, meshlets +        (skips sources whose content     (loads on worker threads,
+                                           cluster LOD DAG; BC7 later)    hash didn't change)              ref counts, hot reload)
 ```
 
 - Everything references assets by **Guid**, never by path. The Guid lives in the `.meta` file next to the source.

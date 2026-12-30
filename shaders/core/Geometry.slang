@@ -19,6 +19,7 @@ struct VSOut {
     float4 prevClip : TEXCOORD2;
     nointerpolation uint drawIndex : TEXCOORD3;
     nointerpolation uint cluster : TEXCOORD4; // meshlet (or draw) id, for the debug view
+    nointerpolation uint lodLevel : TEXCOORD5; // the meshlet's LOD level, for the debug view
 };
 
 struct DepthOut {
@@ -45,6 +46,7 @@ VSOut mainVertex(Draw draw, Vertex v, uint drawIndex, uint cluster)
     o.prevClip = mul(pc.frame->prevViewProjNoJitter, prevWorld);
     o.drawIndex = drawIndex;
     o.cluster = cluster;
+    o.lodLevel = 0; // (mesh shaders fill it in)
     return o;
 }
 
