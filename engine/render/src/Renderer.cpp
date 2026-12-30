@@ -2,6 +2,7 @@
 #include "ember/render/RenderGraph.h"
 
 #include "ClusterStreaming.h"
+#include "RayTracing.h"
 #include "GpuTypes.h"
 #include "ShaderLibrary.h"
 
@@ -115,6 +116,7 @@ struct GpuModel {
     u32 firstGroup = 0; // global id of its first DAG group
     SyncPoint upload;      // the transfer-queue copy of its data
     bool resident = false; // upload finished: safe to draw
+    RtModel rt;            // ray tracing proxy and BLASes (devices with ray queries)
 };
 
 void destroyModelResources(Device& device, GpuModel& model)
@@ -126,6 +128,7 @@ void destroyModelResources(Device& device, GpuModel& model)
     for (TextureHandle texture : model.textures) {
         device.destroyTexture(texture);
     }
+    destroyRtModel(device, model.rt);
 }
 
 // One skinning dispatch: one primitive of one skinned instance (see skinning.slang).
@@ -203,6 +206,7 @@ struct Pipelines {
     PipelineHandle swReset;
     PipelineHandle swClearTiles;
     PipelineHandle swMerge;
+    PipelineHandle rayTraced; // the ray traced debug view (devices with ray queries)
 
     // Every pipeline that must exist; the mesh shader ones are listed separately (they're optional).
     auto required()
@@ -222,6 +226,7 @@ struct Pipelines {
                           &mesh.visibility[0], &mesh.visibility[1], &mesh.visibility[2]};
     }
     auto softwareRaster() { return std::array{&swRaster, &swReset, &swClearTiles, &swMerge}; }
+    auto rayTracing() { return std::array{&rayTraced}; }
 };
 
 // GPU-written draw lists for one pass: per list a 16-byte header in `args` (the indirect arguments
@@ -291,6 +296,9 @@ struct Renderer::Impl {
 
     SlotMap<GpuModel, ModelTag> models;
     std::unique_ptr<ClusterStreamer> streamer; // created with the first streamed model
+    // Ray tracing (RayTracing.h): this frame's TLAS, when something traces it. Null without ray queries.
+    std::unique_ptr<RtScene> rtScene;
+    bool rtThisFrame = false; // the TLAS is built this frame
     f32 builtShadowBiasConstant = 0.0f; // shadow pipelines bake the depth bias in
     f32 builtShadowBiasSlope = 0.0f;
 
@@ -499,6 +507,7 @@ void Renderer::Impl::shutdown()
     }
     models.forEach([&](GpuModel& model) { destroyModelResources(device, model); });
     streamer.reset();
+    rtScene.reset();
     destroyPipelines(pipelines);
     for (auto* buffers : {&frameBuffers, &lightBuffers, &drawBuffers, &viewBuffers, &statsReadback, &jointBuffers,
                           &skinnedVertexBuffers, &skinnedPrevBuffers}) {
@@ -649,6 +658,11 @@ bool Renderer::Impl::createPipelines()
     const bool softwareRaster = softwareRasterSupported();
     const std::vector<u32>& swRaster = softwareRaster ? shaders.get("sw_raster") : noCode;
     if (softwareRaster && swRaster.empty()) {
+        return false;
+    }
+    const bool rayQuery = device.features().rayQuery;
+    const std::vector<u32>& rayTraced = rayQuery ? shaders.get("raytraced") : noCode;
+    if (rayQuery && rayTraced.empty()) {
         return false;
     }
 
@@ -842,14 +856,19 @@ bool Renderer::Impl::createPipelines()
         desc.debugName = "Software raster: merge";
         p.swMerge = device.createGraphicsPipeline(desc);
     }
+    if (rayQuery) {
+        p.rayTraced = device.createComputePipeline({{rayTraced, "csRayTraced"}, "Ray traced view"});
+    }
 
     const auto required = p.required();
     const auto meshPipelines = p.meshShading();
     const auto swPipelines = p.softwareRaster();
+    const auto rtPipelines = p.rayTracing();
     auto valid = [](PipelineHandle* h) { return h->isValid(); };
     const bool ok = std::all_of(required.begin(), required.end(), valid) &&
                     (!meshShading || std::all_of(meshPipelines.begin(), meshPipelines.end(), valid)) &&
-                    (!softwareRaster || std::all_of(swPipelines.begin(), swPipelines.end(), valid));
+                    (!softwareRaster || std::all_of(swPipelines.begin(), swPipelines.end(), valid)) &&
+                    (!rayQuery || std::all_of(rtPipelines.begin(), rtPipelines.end(), valid));
     if (!ok) {
         EMBER_LOG_ERROR("Some pipelines failed to build; keeping the previous ones");
         destroyPipelines(p);
@@ -873,6 +892,10 @@ void Renderer::Impl::destroyPipelines(Pipelines& p)
         *h = {};
     }
     for (PipelineHandle* h : p.softwareRaster()) {
+        device.destroyPipeline(*h);
+        *h = {};
+    }
+    for (PipelineHandle* h : p.rayTracing()) {
         device.destroyPipeline(*h);
         *h = {};
     }
@@ -1108,6 +1131,9 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
             }
             const mat4 world = instance.transform * nodeMatrix;
             const mat4 prevWorld = previous * prevNodeMatrix;
+            if (rtThisFrame && !skinned) {
+                rtScene->add(model->rt, node.mesh, world, materials);
+            }
             const f32 maxScale = std::sqrt(std::max({glm::dot(vec3(world[0]), vec3(world[0])),
                                                      glm::dot(vec3(world[1]), vec3(world[1])),
                                                      glm::dot(vec3(world[2]), vec3(world[2]))}));
@@ -1258,6 +1284,9 @@ void Renderer::Impl::writeCapture()
         if (s.softwareRaster) {
             EMBER_LOG_INFO("Software raster: {} meshlets, {} triangles", s.swMeshlets, s.swTriangles);
         }
+        if (s.rtInstances > 0) {
+            EMBER_LOG_INFO("Ray tracing: {} instances, {} proxy triangles in the scene's models", s.rtInstances, s.rtTriangles);
+        }
         if (s.streamedModels > 0) {
             constexpr f64 kMiB = 1024.0 * 1024.0;
             EMBER_LOG_INFO("Streaming: {} models, {} of {} groups resident ({} loading), pool {:.1f} of {:.1f} MiB "
@@ -1333,6 +1362,7 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
         built.vertices = model.vertices;
         built.indices = model.indices;
         built.primitives = model.primitives;
+        built.meshes = model.meshes;
         asset::buildMeshlets(built);
         meshletSource = &built;
     }
@@ -1465,6 +1495,12 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
     gpuModel.materials = device.createBuffer(
         {.size = materialBytes, .usage = BufferUsage::Storage | BufferUsage::TransferDst, .debugName = "Model materials"});
     bufferUploads.push_back({gpuModel.materials, materials.data(), materialBytes});
+
+    // Ray tracing: a fixed-detail proxy of the geometry; its BLASes are built once it has landed.
+    RtModelData rtData; // alive until uploadAsync
+    if (device.features().rayQuery) {
+        gpuModel.rt = createRtModel(device, *meshletSource, gpuModel.materialFlags, rtData, bufferUploads);
+    }
 
     gpuModel.upload = device.uploadAsync(bufferUploads, textureUploads);
 
@@ -1634,7 +1670,42 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         r.stats.streamingLoadedBytes = s.loadedBytes;
         r.stats.streamingEvictions = s.evictions;
     }
+    // Ray tracing: the TLAS is only built when something traces it (buildDrawList adds the instances).
+    r.rtThisFrame = device.features().rayQuery && settings.debugView == DebugView::RayTraced;
+    if (r.rtThisFrame) {
+        if (!r.rtScene) {
+            r.rtScene = std::make_unique<RtScene>(device);
+        }
+        r.rtScene->clear();
+    }
     const DrawListInfo drawInfo = r.buildDrawList(scene);
+    RGBuffer rtStructure; // read by every pass that traces rays (the graph orders them after the build)
+    if (r.rtThisFrame) {
+        r.rtScene->prepare();
+        rtStructure = r.graph.importBuffer("TLAS", r.rtScene->structureBuffer());
+        u32 pendingBlas = 0;
+        r.models.forEach([&](const GpuModel& m) {
+            pendingBlas += m.resident && m.rt.scratch.isValid() ? 1 : 0;
+            r.stats.rtTriangles += m.rt.built ? m.rt.triangles : 0;
+        });
+        r.graph.addPass("Ray tracing scene", RGQueue::Graphics, [&](RGBuilder& b) { b.write(rtStructure); },
+                      [rp](RGContext& ctx) {
+                          // New models' BLASes first (their uploads landed: promoteUploads), then the TLAS.
+                          bool built = false;
+                          rp->models.forEach([&](GpuModel& m) {
+                              if (m.resident && m.rt.scratch.isValid()) {
+                                  recordBlasBuilds(rp->device, ctx.cmd, m.rt);
+                                  built = true;
+                              }
+                          });
+                          if (built) {
+                              ctx.cmd.accelerationStructureBarrier();
+                          }
+                          rp->rtScene->record(ctx.cmd);
+                      });
+        r.stats.rtInstances = r.rtScene->instanceCount();
+        r.stats.rtBlasBuilds = pendingBlas;
+    }
     const u32 drawCount = drawInfo.count;
     const bool meshShaders = settings.meshShaders && device.features().meshShaders;
     const bool occlusion = settings.occlusionCulling;
@@ -2544,6 +2615,25 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       });
     }
 
+    // Ray traced debug view: primary rays against the TLAS, shaded simply, over the shaded image.
+    if (rtStructure.isValid()) {
+        graph.addPass("Ray traced view", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(rtStructure);
+                          b.read(environment);
+                          b.write(hdr);
+                      },
+                      [rp, hdr, frameAddress, size](RGContext& ctx) {
+                          gpu::RayTracedPush push{};
+                          push.frame = frameAddress;
+                          push.target = ctx.storageIndex(hdr);
+                          push.size = size;
+                          ctx.cmd.bindPipeline(rp->pipelines.rayTraced);
+                          ctx.cmd.pushConstants(push);
+                          ctx.cmd.dispatch(groups(size.x), groups(size.y));
+                      });
+    }
+
     // TAA: blend this frame into the history.
     RGTexture color = hdr;
     if (settings.taa) {
@@ -2769,6 +2859,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     frame.shadowDistance = shadowDistance;
     frame.aoTexture = ao.isValid() ? device.bindlessIndex(graph.texture(ao)) : device.bindlessIndex(r.whiteTexture);
     frame.giTexture = gi.isValid() ? device.bindlessIndex(graph.texture(gi)) : gpu::kNoTexture;
+    frame.rtInstances = r.rtThisFrame ? r.rtScene->instancesAddress() : 0;
+    frame.scene = r.rtThisFrame ? r.rtScene->sceneIndex() : gpu::kNoTexture;
     frame.lights = device.deviceAddress(r.lightBuffers[slot]);
     frame.clusters = device.deviceAddress(graph.buffer(clusters));
     frame.lightCount = lightCount;

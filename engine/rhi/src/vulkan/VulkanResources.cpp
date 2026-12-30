@@ -124,6 +124,12 @@ VkBufferCreateInfo makeBufferInfo(const Device::Impl& d, const BufferDesc& desc,
     if (has(desc.usage, BufferUsage::TransferDst) || withTransferDst) {
         usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     }
+    if (has(desc.usage, BufferUsage::AccelerationStructure)) {
+        usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    }
+    if (has(desc.usage, BufferUsage::AccelerationStructureInput)) {
+        usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    }
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = desc.size;
     info.usage = usage;

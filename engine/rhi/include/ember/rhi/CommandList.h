@@ -66,6 +66,15 @@ public:
     void copyBuffer(BufferHandle src, u64 srcOffset, BufferHandle dst, u64 dstOffset, u64 size);
     // Sets `size` bytes (a multiple of 4) from `offset` (also) to `value`, repeated. TransferDst.
     void fillBuffer(BufferHandle buffer, u64 offset, u64 size, u32 value);
+
+    // Acceleration structure builds (Device::Features::rayQuery). `scratch`: the device address of
+    // AccelerationStructureSizes::scratch bytes of a Storage buffer (aligned to 256), not shared with
+    // another build before an accelerationStructureBarrier. `instances`: AccelerationStructureInstance
+    // array by device address (16-byte aligned).
+    void buildBlas(AccelerationStructureHandle blas, std::span<const BlasTriangles> geometries, u64 scratch);
+    void buildTlas(AccelerationStructureHandle tlas, u64 instances, u32 instanceCount, u64 scratch);
+    // Makes builds before it visible to later builds and to every shader (ray queries).
+    void accelerationStructureBarrier();
     void copyBufferToTexture(BufferHandle src, u64 srcOffset, TextureHandle dst, u32 mip = 0, u32 layer = 0);
     // Copies mip 0 / layer 0, tightly packed. The texture must be in TransferSrc.
     void copyTextureToBuffer(TextureHandle src, BufferHandle dst, u64 dstOffset = 0);

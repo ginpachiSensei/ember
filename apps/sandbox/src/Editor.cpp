@@ -524,7 +524,7 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
                                "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles",
-                               "LOD levels", "Motion vectors", "Rasterizer", "GI"};
+                               "LOD levels", "Motion vectors", "Rasterizer", "GI", "Ray traced"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);

@@ -92,6 +92,7 @@ enum class DebugView : u32 {
     MotionVectors,   // screen motion since last frame: grey = still, red/green = x/y (use with --no-taa)
     Rasterizer,      // visibility buffer: which rasterizer drew the pixel (blue = hardware, orange = software)
     GlobalIllumination, // diffuse irradiance: screen-space GI, or the irradiance map x SSAO without it
+    RayTraced,          // primary rays against the ray tracing scene (devices with ray queries)
 };
 
 struct RenderSettings {
@@ -182,6 +183,9 @@ struct RenderStats {
     u32 swTriangles = 0;         // of triangles
 
     // Cluster streaming (this frame).
+    u32 rtInstances = 0;  // in this frame's TLAS
+    u32 rtBlasBuilds = 0; // models whose BLASes were built this frame
+    u64 rtTriangles = 0;  // proxy triangles of the models with built BLASes
     u32 streamedModels = 0;
     u32 streamedGroups = 0;   // DAG groups of the streamed models
     u32 residentGroups = 0;

@@ -419,4 +419,33 @@ std::vector<Meshlet> pageMeshlets(const Model& model)
     return out;
 }
 
+RayTracingProxy buildRayTracingProxy(const Model& model, f32 errorFraction)
+{
+    EMBER_PROFILE_FUNCTION();
+    RayTracingProxy proxy;
+    std::vector<u32> remap(model.vertices.size(), ~0u);
+    for (const Primitive& p : model.primitives) {
+        RayTracingProxy::Range range{static_cast<u32>(proxy.indices.size()), 0};
+        const f32 threshold = errorFraction * glm::length(p.boundsMax - p.boundsMin) * 0.5f;
+        for (u32 i = p.firstMeshlet; i < p.firstMeshlet + p.lodMeshletCount; ++i) {
+            const MeshletLod& lod = model.meshletLods[i];
+            if (lod.error > threshold || threshold >= lod.parentError) {
+                continue;
+            }
+            const Meshlet& m = model.meshlets[i];
+            for (u32 t = 0; t < m.triangleCount * 3; ++t) {
+                const u32 vertex = model.meshletVertices[m.vertexOffset + model.meshletTriangles[m.triangleOffset + t]];
+                if (remap[vertex] == ~0u) {
+                    remap[vertex] = static_cast<u32>(proxy.vertices.size());
+                    proxy.vertices.push_back(model.vertices[vertex]);
+                }
+                proxy.indices.push_back(remap[vertex]);
+            }
+            range.triangleCount += m.triangleCount;
+        }
+        proxy.primitives.push_back(range);
+    }
+    return proxy;
+}
+
 } // namespace ember::asset

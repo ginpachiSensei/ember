@@ -18,11 +18,13 @@ struct TextureTag;
 struct SamplerTag;
 struct PipelineTag;
 struct HeapTag;
+struct AccelerationStructureTag;
 using BufferHandle = Handle<BufferTag>;
 using TextureHandle = Handle<TextureTag>;
 using SamplerHandle = Handle<SamplerTag>;
 using PipelineHandle = Handle<PipelineTag>;
 using HeapHandle = Handle<HeapTag>; // a block of GPU memory that placed resources live in
+using AccelerationStructureHandle = Handle<AccelerationStructureTag>; // ray tracing (see Device)
 
 // ---------------------------------------------------------------------------------------------
 // Queues
@@ -90,6 +92,8 @@ enum class BufferUsage : u32 {
     Indirect = 1 << 2, // arguments for indirect draws/dispatches
     TransferSrc = 1 << 3,
     TransferDst = 1 << 4,
+    AccelerationStructure = 1 << 5,      // holds acceleration structures (Device::createAccelerationStructure)
+    AccelerationStructureInput = 1 << 6, // read by acceleration structure builds (vertices, indices, instances)
 };
 EMBER_ENUM_FLAGS(BufferUsage)
 
@@ -257,6 +261,40 @@ struct DrawMeshTasksIndirectCommand {
     u32 groupCountY;
     u32 groupCountZ;
 };
+
+// ---------------------------------------------------------------------------------------------
+// Ray tracing (ray queries from any shader; Device::Features::rayQuery)
+// ---------------------------------------------------------------------------------------------
+
+// Triangles for a bottom-level structure: float3 positions (at the start of each vertex) and u32
+// indices, both by device address in AccelerationStructureInput buffers.
+struct BlasTriangles {
+    u64 vertices = 0;
+    u32 vertexStride = 0;
+    u32 vertexCount = 0;
+    u64 indices = 0;
+    u32 triangleCount = 0;
+    bool opaque = true; // false: any-hit candidates (alpha tests) come back to the ray query
+};
+
+struct AccelerationStructureSizes {
+    u64 structure = 0; // bytes of the structure (a range of an AccelerationStructure buffer)
+    u64 scratch = 0;   // bytes of scratch memory a build needs (Storage buffer)
+};
+
+// One instance of a top-level structure, laid out as the GPU reads it (64 bytes). Shaders get
+// customIndex back from the ray query (CommittedInstanceID).
+struct AccelerationStructureInstance {
+    f32 transform[3][4]; // object -> world, row major (3x4)
+    u32 customIndex : 24;
+    u32 mask : 8;
+    u32 shaderBindingTableOffset : 24;
+    u32 flags : 8; // kInstance*
+    u64 blas;      // Device::accelerationStructureAddress of a bottom-level structure
+};
+static_assert(sizeof(AccelerationStructureInstance) == 64);
+inline constexpr u32 kInstanceDisableCulling = 0x1; // triangles hit from both sides
+inline constexpr u32 kInstanceForceOpaque = 0x4;
 
 // ---------------------------------------------------------------------------------------------
 // Uploads

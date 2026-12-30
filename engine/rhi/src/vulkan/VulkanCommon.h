@@ -39,6 +39,8 @@ inline constexpr u32 kMaxStorageImages = 4096;
 inline constexpr u32 kBindingSampled = 0;
 inline constexpr u32 kBindingSamplers = 1;
 inline constexpr u32 kBindingStorage = 2;
+inline constexpr u32 kBindingScenes = 3; // top-level acceleration structures (only with ray queries)
+inline constexpr u32 kMaxScenes = 64;
 inline constexpr u32 kInvalidIndex = ~0u;
 
 VkFormat toVk(Format format);
@@ -75,6 +77,13 @@ struct VulkanSampler {
 struct VulkanPipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+};
+
+struct VulkanAccelerationStructure {
+    VkAccelerationStructureKHR structure = VK_NULL_HANDLE;
+    VkDeviceAddress address = 0;
+    bool topLevel = false;
+    u32 index = kInvalidIndex; // bindless slot (top level)
 };
 
 struct VulkanHeap {
@@ -198,12 +207,14 @@ struct Device::Impl {
     IndexAllocator sampledIndices{kMaxSampledTextures};
     IndexAllocator samplerIndices{kMaxSamplers};
     IndexAllocator storageIndices{kMaxStorageImages};
+    IndexAllocator sceneIndices{kMaxScenes};
 
     SlotMap<VulkanBuffer, BufferTag> buffers;
     SlotMap<VulkanTexture, TextureTag> textures;
     SlotMap<VulkanSampler, SamplerTag> samplers;
     SlotMap<VulkanPipeline, PipelineTag> pipelines;
     SlotMap<VulkanHeap, HeapTag> heaps;
+    SlotMap<VulkanAccelerationStructure, AccelerationStructureTag> accelerationStructures;
 
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat swapchainFormat = VK_FORMAT_UNDEFINED;

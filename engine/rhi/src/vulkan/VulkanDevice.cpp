@@ -496,6 +496,7 @@ bool Device::Impl::createDevice()
     chain.request();
 
     std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    void** tail = &chain.v13.pNext; // where the next optional feature struct goes
 
     // Optional: mesh shaders (task + mesh stages). Without them the renderer uses indirect draws.
     // They come with geometryShader: the visibility buffer's mesh shader writes each triangle's id as
@@ -511,7 +512,8 @@ bool Device::Impl::createDevice()
             chain.core.features.geometryShader = VK_TRUE;
             meshFeatures.taskShader = VK_TRUE;
             meshFeatures.meshShader = VK_TRUE;
-            chain.v13.pNext = &meshFeatures;
+            *tail = &meshFeatures;
+            tail = &meshFeatures.pNext;
             extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
             features.meshShaders = true;
             shaderStages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
@@ -538,6 +540,38 @@ bool Device::Impl::createDevice()
     }
     EMBER_LOG_INFO("64-bit buffer atomics: {}, fragment stores: {}", features.bufferInt64Atomics ? "yes" : "no",
                    features.fragmentStores ? "yes" : "no");
+
+    // Optional: ray queries (any shader may trace rays through acceleration structures). DDGI's
+    // probes trace with them. Top-level structures go in the bindless table, updated after bind.
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    if (hasDeviceExtension(gpu, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+        hasDeviceExtension(gpu, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+        hasDeviceExtension(gpu, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAs{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+        VkPhysicalDeviceRayQueryFeaturesKHR supportedRq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+        supportedAs.pNext = &supportedRq;
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supportedAs;
+        vkGetPhysicalDeviceFeatures2(gpu, &query);
+        if (supportedAs.accelerationStructure && supportedAs.descriptorBindingAccelerationStructureUpdateAfterBind &&
+            supportedRq.rayQuery) {
+            asFeatures.accelerationStructure = VK_TRUE;
+            asFeatures.descriptorBindingAccelerationStructureUpdateAfterBind = VK_TRUE;
+            rayQueryFeatures.rayQuery = VK_TRUE;
+            *tail = &asFeatures;
+            asFeatures.pNext = &rayQueryFeatures;
+            tail = &rayQueryFeatures.pNext;
+            extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+            extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+            features.rayQuery = true;
+            shaderStages |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        }
+    }
+    EMBER_LOG_INFO("Ray queries: {}", features.rayQuery ? "yes" : "no");
 
     VkDeviceCreateInfo createInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     createInfo.pNext = &chain.core;
@@ -579,23 +613,25 @@ void Device::Impl::createBindless()
         {kBindingSampled, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxSampledTextures, VK_SHADER_STAGE_ALL, nullptr},
         {kBindingSamplers, VK_DESCRIPTOR_TYPE_SAMPLER, kMaxSamplers, VK_SHADER_STAGE_ALL, nullptr},
         {kBindingStorage, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxStorageImages, VK_SHADER_STAGE_ALL, nullptr},
+        {kBindingScenes, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kMaxScenes, VK_SHADER_STAGE_ALL, nullptr},
     };
+    const u32 bindingCount = features.rayQuery ? 4u : 3u; // acceleration structures need the extension
     // Partially bound: unused slots may stay empty. Update-after-bind: new textures can be added
     // while earlier frames that use the table are still running on the GPU.
     const VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
                                            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
                                            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-    const VkDescriptorBindingFlags bindingFlags[] = {flags, flags, flags};
+    const VkDescriptorBindingFlags bindingFlags[] = {flags, flags, flags, flags};
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    flagsInfo.bindingCount = 3;
+    flagsInfo.bindingCount = bindingCount;
     flagsInfo.pBindingFlags = bindingFlags;
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.pNext = &flagsInfo;
     layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    layoutInfo.bindingCount = 3;
+    layoutInfo.bindingCount = bindingCount;
     layoutInfo.pBindings = bindings;
     EMBER_VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &bindlessLayout));
 
@@ -603,11 +639,12 @@ void Device::Impl::createBindless()
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxSampledTextures},
         {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxSamplers},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxStorageImages},
+        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kMaxScenes},
     };
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     poolInfo.maxSets = 1;
-    poolInfo.poolSizeCount = 3;
+    poolInfo.poolSizeCount = bindingCount;
     poolInfo.pPoolSizes = poolSizes;
     EMBER_VK_CHECK(vkCreateDescriptorPool(device, &poolInfo, nullptr, &bindlessPool));
 

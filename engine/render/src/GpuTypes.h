@@ -114,8 +114,12 @@ struct FrameData {
     u32 streamFrame;    // never 0, so cleared words never match
     u32 giTexture;      // sampled index: screen-space GI, half resolution; kNoTexture: off
     u32 pad2;
+
+    u64 rtInstances; // ray tracing: RtInstance per TLAS instance (its customIndex)
+    u32 scene;       // ray tracing: the TLAS's index in gScenes; kNoTexture: no ray tracing
+    u32 pad3;
 };
-static_assert(sizeof(FrameData) == 960); // 11 matrices + 16 rows of 16 bytes
+static_assert(sizeof(FrameData) == 976); // 11 matrices + 17 rows of 16 bytes
 
 // --- GPU-driven rendering ------------------------------------------------------------------------
 
@@ -413,6 +417,31 @@ struct BloomPush {
     uvec2 size;
 };
 static_assert(sizeof(BloomPush) == 40);
+
+// --- Ray tracing (RayTracing.h, core/RayTracing.slang) ------------------------------------------
+
+// What a ray hit, by the TLAS instance's customIndex: its proxy geometry and materials.
+struct RtInstance {
+    u64 vertices;   // asset::Vertex, the model's proxy
+    u64 indices;    // u32, into vertices
+    u64 geometries; // RtGeometry by the hit's geometry index
+    u64 materials;  // the model's gpu::Material array
+};
+static_assert(sizeof(RtInstance) == 32);
+
+struct RtGeometry {
+    u32 firstIndex; // the primitive's triangles in RtInstance::indices
+    u32 material;
+};
+static_assert(sizeof(RtGeometry) == 8);
+
+struct RayTracedPush {
+    u64 frame;
+    u32 target; // storage index: HDR color
+    u32 pad;
+    uvec2 size;
+};
+static_assert(sizeof(RayTracedPush) == 24);
 
 struct ExposurePush {
     u32 source;
