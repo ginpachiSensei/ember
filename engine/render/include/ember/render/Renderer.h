@@ -139,6 +139,10 @@ struct RenderSettings {
     // more work its way; past a couple of pixels the hardware is faster (docs/design/software-raster.md).
     bool softwareRaster = true;
     f32 swRasterPixels = 1.0f;
+    // Cluster streaming (mesh shaders): models keep only the DAG groups their cuts use in a page pool
+    // of streamingPoolMb, loading finer ones on demand. Decided when a model is uploaded.
+    bool clusterStreaming = true;
+    u32 streamingPoolMb = 256;
 
     // Light culling, shadow culling and SSAO run on the compute queue, overlapping graphics work.
     // Off: they run on the graphics queue, which makes per-pass GPU times add up (no overlap).
@@ -170,6 +174,15 @@ struct RenderStats {
     u32 triangles = 0;
     u32 swMeshlets = 0;          // of meshletsDrawn: rasterized in software
     u32 swTriangles = 0;         // of triangles
+
+    // Cluster streaming (this frame).
+    u32 streamedModels = 0;
+    u32 streamedGroups = 0;   // DAG groups of the streamed models
+    u32 residentGroups = 0;
+    u32 loadingGroups = 0;    // pages being copied in
+    u64 streamingPoolBytes = 0;
+    u64 streamingPoolUsed = 0;
+    u64 streamingPageBytes = 0; // every page of the streamed models
 
     // Alpha-blended draws: culled and sorted on the CPU, this frame.
     u32 transparentDraws = 0; // in the scene

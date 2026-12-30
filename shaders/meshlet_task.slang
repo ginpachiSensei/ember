@@ -62,12 +62,14 @@ void tsMain(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
 
     uint index = item.firstMeshlet + lane;
     bool skinned = (draw.flags & DRAW_FLAG_SKINNED) != 0;
+    bool streamed = (draw.flags & DRAW_FLAG_STREAMED) != 0;
     bool lod = (pc.flags & DRAW_LOD) != 0 && !skinned; // a skinned draw's DAG is bind pose: level 0 only
     if (index < (lod ? draw.lodMeshletCount : draw.meshletCount)) {
-        Meshlet m = draw.meshlets[index];
+        Meshlet m = draw.meshlets[index]; // bounds only: no need for loadMeshlet
         // The LOD cut is always the camera's (view 0), shadow passes included: shadows are cast by
-        // the same geometry the camera sees.
-        bool visible = !lod || lodInCut(pc.views[0], draw, draw.meshletLods[index]);
+        // the same geometry the camera sees. Streamed draws also need the groups resident.
+        bool visible = streamed ? streamedInCut(pc.views[0], draw, draw.meshletLods[index], lod)
+                                : !lod || lodInCut(pc.views[0], draw, draw.meshletLods[index]);
         if (visible && (pc.flags & DRAW_MESHLET_CULLING) != 0 && !skinned) {
             CullView view = pc.views[pc.view];
             float3 center = mul(draw.model, float4(m.center, 1.0)).xyz;

@@ -101,7 +101,7 @@ void csResolve(uint3 id : SV_DispatchThreadID)
     Draw draw = pc.draws[cluster.drawIndex];
     bool software = (cluster.meshletIndex & CLUSTER_SOFTWARE) != 0; // drawn by sw_raster.slang
     uint meshletIndex = cluster.meshletIndex & CLUSTER_MESHLET_MASK;
-    Meshlet m = draw.meshlets[meshletIndex];
+    Meshlet m = loadMeshlet(draw, meshletIndex);
     uint3 corner = meshletTriangle(draw, m, triangle);
     Vertex v0 = meshletVertex(draw, m, corner.x);
     Vertex v1 = meshletVertex(draw, m, corner.y);

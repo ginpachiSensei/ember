@@ -63,11 +63,17 @@ watertight.
     closure.
 - **Fallbacks:**
   - Skinned models and the indirect-draw path keep today's full upload.
-  - Streaming needs mesh shaders and cluster LOD.
+  - Streaming needs mesh shaders, enabled when the model is uploaded. Without cluster LOD the
+    finest resident level is drawn.
 
 ## Steps
 
-1. Asset side: group ids in `MeshletLod`, groups and dependencies, pages; cooked format v5;
+1. Done. Asset side: group ids in `MeshletLod`, groups and dependencies, pages; cooked format v5;
    residency-aware cut tests.
-2. Renderer: streamed models drawn from a pool with every page resident (images must match).
+2. Done. Renderer: streamed models drawn from a pool with every page resident. Captures match
+   `--no-streaming` (counts identical, images within the usual run-to-run noise).
+   - `ClusterStreamer` (engine/render/src/ClusterStreaming.h) owns the pool, the residency
+     table and the loads.
+   - Shaders reach meshlet geometry only through `loadMeshlet` and `meshletVertex`.
+   - Blended or skinned models, and the vertex-shader path, keep the full upload.
 3. Streaming: requests, the loader, eviction, budget, stats; then measurements.

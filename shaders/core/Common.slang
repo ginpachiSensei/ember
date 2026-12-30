@@ -174,14 +174,22 @@ struct Draw {
     float maxScale;           // largest axis scale of `model` (scales meshlet spheres)
     uint lodMeshletCount;     // every level of the LOD DAG, level 0 first
     float4* prevPositions;    // skinned: last frame's positions (xyz), indexed like `vertices`
+    uint* groupResidency;     // streamed: per DAG group of the primitive, its page's pool offset
+                              // (in Vertex units), or NOT_RESIDENT
     uint flags;               // DRAW_FLAG_*
-    uint pad;
+    uint firstGroup;          // streamed: the global id of the primitive's first group
 };
 
 // Draw::flags
 // Skinned: `vertices` are this frame's skinned copy (skinning.slang). Meshlet bounds and the LOD
 // DAG describe the bind pose, so such draws skip meshlet culling and draw LOD level 0.
 static const uint DRAW_FLAG_SKINNED = 1;
+// Streamed (docs/design/cluster-streaming.md): `vertices` and `meshletTriangles` point at the cluster
+// page pool, and `meshlets` hold offsets into their group's page: loadMeshlet adds where the page is.
+// Only resident groups are drawn. meshletCount == lodMeshletCount: every level is a candidate.
+static const uint DRAW_FLAG_STREAMED = 2;
+static const uint NOT_RESIDENT = 0xffffffffu;
+static const uint PAGE_ALIGNMENT = 32; // bytes per pool unit (one Vertex)
 
 // Where a vertex (an index into draw.vertices) was last frame, in the draw's object space.
 float3 previousPosition(Draw draw, uint vertex, float3 current)
@@ -319,9 +327,26 @@ uint3 meshletTriangle(Draw draw, Meshlet m, uint triangle)
     return result;
 }
 
+// A meshlet's header, with its data's place filled in for streamed draws (whose group must be
+// resident: only those are drawn).
+Meshlet loadMeshlet(Draw draw, uint index)
+{
+    Meshlet m = draw.meshlets[index];
+    if ((draw.flags & DRAW_FLAG_STREAMED) != 0) {
+        uint page = draw.groupResidency[draw.meshletLods[index].group];
+        m.vertexOffset += page;
+        m.triangleOffset += page * PAGE_ALIGNMENT;
+    }
+    return m;
+}
+
 // The vertex behind one of a meshlet's local vertex indices, and its index into draw.vertices.
+// A page holds its meshlets' vertices in order, so streamed ones need no index list.
 uint meshletVertexIndex(Draw draw, Meshlet m, uint localIndex)
 {
+    if ((draw.flags & DRAW_FLAG_STREAMED) != 0) {
+        return m.vertexOffset + localIndex;
+    }
     return draw.meshletVertices[m.vertexOffset + localIndex];
 }
 
@@ -348,7 +373,7 @@ bool lodAcceptable(CullView camera, Draw draw, float3 center, float radius, floa
 // numbers, in different threads, and must agree bit for bit, or both get drawn (overlap) or
 // neither (a hole). So both tests run through one loop body: the same instructions, whatever the
 // compiler fuses or reorders (`precise` alone doesn't reach every operation).
-bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
+bool2 lodAcceptablePair(CullView camera, Draw draw, MeshletLod lod)
 {
     bool acceptable[2];
     [loop]
@@ -357,7 +382,28 @@ bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
         float error = k == 0 ? lod.error : lod.parentError;
         acceptable[k] = lodAcceptable(camera, draw, sphere.xyz, sphere.w, error);
     }
-    return acceptable[0] && !acceptable[1];
+    return bool2(acceptable[0], acceptable[1]);
+}
+
+bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
+{
+    bool2 acceptable = lodAcceptablePair(camera, draw, lod);
+    return acceptable.x && !acceptable.y;
+}
+
+// The cut of a streamed draw, where only some groups are resident: a meshlet is drawn when its own
+// group is resident, its parent's error is too big, and either its own error is small enough or the
+// finer group that would replace it is missing. The loader keeps the resident set closed (a group
+// only with the groups of the meshlets made from it), so this never leaves holes or overlaps
+// (tested on the CPU in ClusterLodTests.cpp). Without LOD (useLod false), only full detail is
+// acceptable: the finest resident level is drawn.
+bool streamedInCut(CullView camera, Draw draw, MeshletLod lod, bool useLod)
+{
+    bool2 acceptable = useLod ? lodAcceptablePair(camera, draw, lod) : bool2(lod.error <= 0.0, lod.parentError <= 0.0);
+    if (draw.groupResidency[lod.group] == NOT_RESIDENT || acceptable.y) {
+        return false;
+    }
+    return lod.selfGroup == NO_LOD_GROUP || acceptable.x || draw.groupResidency[lod.selfGroup] == NOT_RESIDENT;
 }
 
 // Bounding sphere vs. the view's planes.

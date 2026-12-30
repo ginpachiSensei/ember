@@ -137,12 +137,14 @@ struct Draw {
     f32 maxScale;
     u32 lodMeshletCount; // every level of the LOD DAG, level 0 first
     u64 prevPositions;   // skinned: last frame's positions (vec4 each), indexed like `vertices`
+    u64 groupResidency;  // streamed: this primitive's first entry in this frame's residency table
     u32 flags;           // kDrawFlag*
-    u32 pad;
+    u32 firstGroup;      // streamed: the global id of the primitive's first DAG group
 };
-static_assert(sizeof(Draw) == 248);
+static_assert(sizeof(Draw) == 256);
 
-inline constexpr u32 kDrawFlagSkinned = 1; // vertices are this frame's skinned copy (skinning.slang)
+inline constexpr u32 kDrawFlagSkinned = 1;  // vertices are this frame's skinned copy (skinning.slang)
+inline constexpr u32 kDrawFlagStreamed = 2; // geometry in the cluster page pool (see ClusterStreaming.h)
 
 struct SkinPush {
     u64 source;     // the primitive's first bind-pose vertex

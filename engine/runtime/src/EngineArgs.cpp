@@ -34,6 +34,10 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.render.clusterLod = false;
         } else if (arg == "--lod-error" && hasValue) {
             desc.render.lodErrorPixels = std::stof(argv[++i]);
+        } else if (arg == "--no-streaming") {
+            desc.render.clusterStreaming = false;
+        } else if (arg == "--streaming-pool-mb" && hasValue) {
+            desc.render.streamingPoolMb = static_cast<u32>(std::stoul(argv[++i]));
         } else if (arg == "--no-sw-raster") {
             desc.render.softwareRaster = false;
         } else if (arg == "--sw-raster-px" && hasValue) {

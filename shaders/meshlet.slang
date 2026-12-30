@@ -14,7 +14,7 @@ void msMain(uint lane : SV_GroupIndex, uint3 groupId : SV_GroupID, in payload Pa
 {
     Draw draw = pc.draws[payload.drawIndex];
     uint meshletIndex = payload.meshlets[groupId.x];
-    Meshlet m = draw.meshlets[meshletIndex];
+    Meshlet m = loadMeshlet(draw, meshletIndex);
     SetMeshOutputCounts(m.vertexCount, m.triangleCount);
 
     // The debug view colors meshlets: any id unique per meshlet will do.
