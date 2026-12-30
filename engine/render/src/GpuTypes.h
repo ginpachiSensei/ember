@@ -136,8 +136,27 @@ struct Draw {
     u32 bin;
     f32 maxScale;
     u32 lodMeshletCount; // every level of the LOD DAG, level 0 first
+    u64 prevPositions;   // skinned: last frame's positions (vec4 each), indexed like `vertices`
+    u32 flags;           // kDrawFlag*
+    u32 pad;
 };
-static_assert(sizeof(Draw) == 232);
+static_assert(sizeof(Draw) == 248);
+
+inline constexpr u32 kDrawFlagSkinned = 1; // vertices are this frame's skinned copy (skinning.slang)
+
+struct SkinPush {
+    u64 source;     // the primitive's first bind-pose vertex
+    u64 skin;       // its first asset::SkinVertex
+    u64 joints;     // this frame's joint matrices of the instance's skin
+    u64 prevJoints; // last frame's
+    u64 target;     // skinned vertices out
+    u64 prevTarget; // last frame's positions out (vec4)
+    u32 vertexCount;
+    u32 pad0;
+    u32 pad1;
+    u32 pad2;
+};
+static_assert(sizeof(SkinPush) == 64);
 
 inline constexpr u32 kCullViewOcclusion = 1;
 inline constexpr u32 kCullViewCone = 2;

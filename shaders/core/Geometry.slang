@@ -33,10 +33,11 @@ float4 clipPosition(float4x4 viewProj, float4 world)
     return mul(viewProj, world);
 }
 
-VSOut mainVertex(Draw draw, Vertex v, uint drawIndex, uint cluster)
+// prevPosition: where the vertex was last frame in object space (moves when skinned).
+VSOut mainVertex(Draw draw, Vertex v, float3 prevPosition, uint drawIndex, uint cluster)
 {
     float4 world = mul(draw.model, float4(v.position, 1.0));
-    float4 prevWorld = mul(draw.prevModel, float4(v.position, 1.0));
+    float4 prevWorld = mul(draw.prevModel, float4(prevPosition, 1.0));
     VSOut o;
     o.position = clipPosition(pc.frame->viewProj, world);
     o.worldPos = world.xyz;

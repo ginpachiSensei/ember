@@ -9,7 +9,9 @@
 #include "ember/render/Renderer.h"
 #include "ember/scene/Scene.h"
 
+#include <memory>
 #include <unordered_map>
+#include <vector>
 
 namespace ember::runtime {
 
@@ -39,13 +41,21 @@ public:
     // on the GPU. False while it is still loading or uploading, or if no entity uses it.
     bool modelBounds(const render::Renderer& renderer, const Guid& model, vec3& outMin, vec3& outMax) const;
 
+    // The node hierarchy, skins and animations of a model the scene uses, once it is on the GPU (an
+    // empty rig for static models). Null while it is still loading.
+    const asset::Rig* rig(const Guid& model) const;
+
 private:
     friend class Engine; // drives the world: one sync + extract per frame
 
     // Scene -> render scene, in three steps, once per frame after the transforms are updated.
     void syncModels(asset::AssetManager& assets, render::Renderer& renderer);
     void syncEnvironment(asset::AssetManager& assets, render::Renderer& renderer);
+    // Advances every Animator by dt (seconds): game time, so before extract.
+    void updateAnimations(f32 dt);
     void extract();
+    // Appends an instance's pose (node matrices, then joint matrices) to the render scene.
+    u32 extractPose(const asset::Rig& rig, const scene::Animator* animator);
     // Frees the GPU models. Call with the GPU idle.
     void destroyModels(render::Renderer& renderer);
 
@@ -56,6 +66,8 @@ private:
         u32 version = 0;
         render::ModelHandle pending;
         u32 pendingVersion = 0;
+        std::shared_ptr<const asset::Rig> rig; // of `handle`'s data (and `pending`'s, once swapped)
+        std::shared_ptr<const asset::Rig> pendingRig;
         bool builtIn = false; // registered by the app, not backed by an asset
         bool usedThisFrame = false;
     };
@@ -63,6 +75,8 @@ private:
     scene::Scene m_scene;
     render::RenderScene m_renderScene;
     std::unordered_map<Guid, LoadedModel> m_models;
+
+    std::vector<asset::Node> m_poseScratch;
 
     Guid m_environment;         // wanted
     Guid m_acquiredEnvironment; // the asset we hold a reference to

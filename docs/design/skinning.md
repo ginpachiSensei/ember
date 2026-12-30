@@ -1,6 +1,6 @@
 # Skinning and skeletal animation
 
-Status: in progress (branch `skinning`).
+Status: implemented.
 
 glTF skins and animations, played on the CPU, with skinning on the GPU (compute, before culling).
 The skinned vertices then go through every existing path (visibility buffer, forward, shadows,

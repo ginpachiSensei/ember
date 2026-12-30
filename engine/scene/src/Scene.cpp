@@ -28,6 +28,7 @@ void registerBuiltins()
         Scene::registerComponent<PointLight>("PointLight");
         Scene::registerComponent<SpotLight>("SpotLight");
         Scene::registerComponent<Spin>("Spin");
+        Scene::registerComponent<Animator>("Animator");
     });
 }
 

@@ -73,6 +73,16 @@ struct SpotLight {
     f32 outerAngle = 25.0f; // ...fading to nothing here
 };
 
+// Plays one of the entity's model's animations (glTF clips, by index). Skinned models without one
+// show their rest pose.
+struct Animator {
+    u32 clip = 0;
+    f32 time = 0.0f;  // seconds into the clip
+    f32 speed = 1.0f; // playback rate (negative plays backwards)
+    bool playing = true;
+    bool loop = true;
+};
+
 // Demo gameplay component: rotates the entity around an axis.
 struct Spin {
     vec3 axis{0.0f, 1.0f, 0.0f};
@@ -88,3 +98,4 @@ EMBER_REFLECT_DECLARE(ember::scene::DirectionalLight)
 EMBER_REFLECT_DECLARE(ember::scene::PointLight)
 EMBER_REFLECT_DECLARE(ember::scene::SpotLight)
 EMBER_REFLECT_DECLARE(ember::scene::Spin)
+EMBER_REFLECT_DECLARE(ember::scene::Animator)

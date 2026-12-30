@@ -204,6 +204,15 @@ float3 idColor(uint id)
 // The whole surface
 // ---------------------------------------------------------------------------------------------
 
+// Debug view 13: a motion vector (uv units) as a color. Grey is still; red and green grow with
+// rightward and downward motion, 16 pixels per frame saturating.
+static const uint DEBUG_VIEW_MOTION = 13;
+float3 motionColor(FrameData frame, float2 motion)
+{
+    float2 pixels = motion * frame.viewportSize;
+    return float3(0.5 + 0.5 * clamp(pixels / 16.0, -1.0, 1.0), 0.5) * 0.4;
+}
+
 // The lit color of the point (or a debug view of it).
 float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
 {

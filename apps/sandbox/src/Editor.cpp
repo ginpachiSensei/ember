@@ -183,6 +183,27 @@ void drawInspector(Sandbox& app, runtime::Engine& engine)
                     ImGui::EndCombo();
                 }
             }
+            if (std::string_view(type.name) == "Animator") {
+                // Clips by name (the field above is the index), with the playhead as a slider.
+                auto& animator = *static_cast<scene::Animator*>(data);
+                const scene::MeshRenderer* mesh = registry.try_get<scene::MeshRenderer>(e);
+                const asset::Rig* rig = mesh ? engine.world().rig(mesh->model) : nullptr;
+                if (!rig || rig->animations.empty()) {
+                    ImGui::TextDisabled("The model has no animations.");
+                } else {
+                    const u32 clip = std::min<u32>(animator.clip, static_cast<u32>(rig->animations.size()) - 1);
+                    if (ImGui::BeginCombo("Clip", rig->animations[clip].name.c_str())) {
+                        for (u32 c = 0; c < rig->animations.size(); ++c) {
+                            if (ImGui::Selectable(rig->animations[c].name.c_str(), c == clip)) {
+                                animator.clip = c;
+                                animator.time = 0.0f;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SliderFloat("Playhead", &animator.time, 0.0f, rig->animations[clip].duration, "%.2f s");
+                }
+            }
         }
         ImGui::PopID();
     }
@@ -438,6 +459,9 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         ImGui::EndDisabled();
 
         ImGui::Text("Draws: %u", stats.draws);
+        if (stats.skinnedDraws > 0) {
+            ImGui::TextDisabled("  skinned %u (%u vertices)", stats.skinnedDraws, stats.skinnedVertices);
+        }
         ImGui::TextDisabled("  drawn %u early + %u late", stats.drawsEarly, stats.drawsLate);
         ImGui::TextDisabled("  culled %u frustum, %u occluded", stats.drawsFrustumCulled, stats.drawsOccluded);
         if (stats.transparentDraws > 0) {
@@ -473,7 +497,7 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
                                "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles",
-                               "LOD levels"};
+                               "LOD levels", "Motion vectors"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);

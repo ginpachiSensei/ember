@@ -54,12 +54,14 @@ re-cook and reload the same way. The Scene panel shows the entity hierarchy (dra
 Inspector edits any component, and Save/Load write `content/scenes/sandbox.scene.json`.
 **Import model...** in the Scene panel (or dropping .glb/.gltf files on the window) copies the
 model into `content/models/`, cooks it in the background and places it in front of the camera,
-scaled to a sensible size if it's tiny or huge.
+scaled to a sensible size if it's tiny or huge. Animated models start playing their first clip;
+the Inspector's Animator picks the clip, speed and playhead.
 
 Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>` (also used by
 captures, which otherwise use the built-in scene),
-`--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views),
-`--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable).
+`--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views;
+13 = motion vectors, best with `--no-taa`),
+`--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable), `--no-taa`.
 
 Benchmarking GPU-driven rendering: `--stress 64` replaces the scene with a 64 x 64 block city
 (~9.9k draws; the Scene panel's Stress button loads a 48 x 48 one). `--gpu-times` logs each render

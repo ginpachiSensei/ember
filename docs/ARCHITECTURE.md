@@ -125,6 +125,7 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
 
   ```
   [IBL bake, only when the sky changes]   [light culling: lights -> 16x9x24 clusters]
+  skinning (compute: skinned vertices + last frame's positions, only when something is skinned)
   cull (early) -> visibility (early) -> Hi-Z pyramid -> cull (late) -> visibility (late)
   -> view depth -> [SSAO -> SSAO blur]
                    [cull (shadows)] -> shadow cascades (4 in one atlas)   <- overlaps SSAO
@@ -202,6 +203,24 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     filter and TAA average the noise out.
   - Not yet: order-independent transparency, sorting within a draw, transparent objects in SSAO or
     in the Hi-Z pyramid (they never occlude), refraction.
+- **Skinning** ([design](design/skinning.md)). The cooker keeps a model's node hierarchy, skins
+  and animations (`asset::Rig`) and per-vertex joint weights. Each frame the World samples every
+  `Animator`'s clip on the CPU (`asset::sampleAnimation`, step / linear / cubic spline) into node
+  and joint matrices, which go to the renderer as `RenderScene::poses`; skinned models without an
+  Animator show their rest pose, and rigidly animated nodes just move.
+  - The draw list gives each skinned primitive a range of this frame slot's skinned vertex buffers
+    and points its Draw there (offset so absolute vertex indices, and so meshlets and index
+    buffers, are shared with the static data). A compute pass skins into them first thing in the
+    frame, along with each vertex's position under last frame's joints, and every geometry pass
+    declares it reads them. Everything downstream (visibility buffer, forward, shadows,
+    transparency) treats them as static geometry.
+  - Bounds: each joint has a mesh-space sphere around the vertices it moves; moved by its joint
+    matrix, the spheres bound the posed mesh (a skinned vertex is a weighted average of points in
+    them). Meshlet bounds and the LOD DAG describe the bind pose, so skinned draws skip meshlet
+    culling and draw LOD level 0 (`DRAW_FLAG_SKINNED`).
+  - Motion vectors use the previous positions, so animated surfaces reproject correctly in TAA
+    (debug view 13 shows them). Captures step animations at a fixed 60 Hz.
+  - Not yet: morph targets, blending between clips, skinned meshes in the LOD DAG.
 - **GPU-driven drawing** (Phase 5). The CPU writes one `gpu::Draw` per primitive instance (transforms,
   this frame's and last frame's, buffer addresses, world bounding sphere, bin) and does no culling.
   - *Culling* (`cull.slang`) tests every draw against every view (camera, each cascade) and appends
@@ -301,7 +320,8 @@ Fixed timestep for simulation, variable for rendering. Sync points: *extract* an
 ```
 content/ (glb/gltf/hdr + .meta Guid) -> ember_cooker -> build/cooked/<guid>.emodel|.eenv + manifest.json -> AssetManager
                                           (mip chains, meshlets +        (skips sources whose content     (loads on worker threads,
-                                           cluster LOD DAG; BC7 later)    hash didn't change)              ref counts, hot reload)
+                                           cluster LOD DAG, rig and       hash didn't change and cooker    ref counts, hot reload)
+                                           skin weights; BC7 later)       version is the same)
 ```
 
 - Everything references assets by **Guid**, never by path. The Guid lives in the `.meta` file next to the source.
