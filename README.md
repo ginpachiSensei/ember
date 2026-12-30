@@ -56,7 +56,8 @@ Inspector edits any component, and Save/Load write `content/scenes/sandbox.scene
 model into `content/models/`, cooks it in the background and places it in front of the camera,
 scaled to a sensible size if it's tiny or huge.
 
-Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>`,
+Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>` (also used by
+captures, which otherwise use the built-in scene),
 `--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views),
 `--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable).
 
