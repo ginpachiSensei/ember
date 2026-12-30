@@ -31,6 +31,7 @@ static_assert(sizeof(Material) == 80);
 
 inline constexpr u32 kMaterialAlphaMask = 1;
 inline constexpr u32 kMaterialDoubleSided = 2;
+inline constexpr u32 kMaterialBlend = 4; // drawn by the transparent pass, never binned
 
 inline constexpr u32 kLightPoint = 0;
 inline constexpr u32 kLightSpot = 1;

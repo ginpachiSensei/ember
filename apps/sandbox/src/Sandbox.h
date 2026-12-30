@@ -20,6 +20,7 @@ inline constexpr Guid kStressBoxModel{0x00000000000e3be4ull, 0x0000000000000003u
 // The sandbox's own flags; the engine's are in runtime::EngineDesc.
 struct Options {
     std::filesystem::path scenePath;
+    bool sceneGiven = false; // --scene: load it even for captures (they use the default scene otherwise)
     bool useHdr = false;
     std::optional<std::array<f32, 5>> camera;
     std::optional<std::array<f32, 2>> sun;

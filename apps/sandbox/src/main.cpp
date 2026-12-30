@@ -45,6 +45,7 @@ Options parseOptions(const std::vector<std::string>& args)
         const bool hasValue = i + 1 < args.size();
         if (arg == "--scene" && hasValue) {
             options.scenePath = args[++i];
+            options.sceneGiven = true;
         } else if (arg == "--hdr") {
             options.useHdr = true;
         } else if (arg == "--camera" && hasValue) {
@@ -60,7 +61,8 @@ Options parseOptions(const std::vector<std::string>& args)
     return options;
 }
 
-// Spheres in a grid (metallic rows x roughness columns), a ground plane and a couple of cubes.
+// Spheres in a grid (metallic rows x roughness columns), a ground plane, a couple of cubes, and
+// some glass (alpha-blended) in front: tinted spheres and a pane.
 asset::Model makeTestShapes()
 {
     asset::Model model;
@@ -94,6 +96,31 @@ asset::Model makeTestShapes()
     model.instances.push_back({glm::rotate(glm::translate(mat4(1.0f), vec3(-3.0f, 0.75f, 0.8f)), 0.6f, vec3(0, 1, 0)) *
                                    glm::scale(mat4(1.0f), vec3(0.6f, 1.5f, 0.6f)),
                                cube});
+    // Glass: double-sided, so the far side of each sphere shows through the near side.
+    const vec4 tints[4] = {vec4(0.2f, 0.6f, 1.0f, 0.35f), vec4(0.3f, 1.0f, 0.5f, 0.45f), vec4(1.0f, 0.85f, 0.2f, 0.55f),
+                           vec4(1.0f, 0.3f, 0.4f, 0.7f)};
+    for (int i = 0; i < 4; ++i) {
+        const u32 glass = asset::addMaterial(model, {.baseColorFactor = tints[i],
+                                                     .metallicFactor = 0.0f,
+                                                     .roughnessFactor = 0.08f,
+                                                     .alphaMode = asset::AlphaMode::Blend,
+                                                     .doubleSided = true,
+                                                     .name = "Glass"});
+        const u32 mesh = asset::addSphereMesh(model, glass, 0.3f);
+        model.instances.push_back({glm::translate(mat4(1.0f), vec3(-1.95f + 1.3f * static_cast<f32>(i), 0.3f, 1.4f)), mesh});
+    }
+    const u32 pane = asset::addMaterial(model, {.baseColorFactor = vec4(0.75f, 0.9f, 1.0f, 0.2f),
+                                                .metallicFactor = 0.0f,
+                                                .roughnessFactor = 0.05f,
+                                                .alphaMode = asset::AlphaMode::Blend,
+                                                .doubleSided = true,
+                                                .name = "Glass pane"});
+    const u32 paneMesh = asset::addPlaneMesh(model, pane, 1.6f);
+    model.instances.push_back({glm::translate(mat4(1.0f), vec3(2.3f, 0.8f, 2.4f)) *
+                                   glm::rotate(mat4(1.0f), -0.45f, vec3(0, 1, 0)) *
+                                   glm::rotate(mat4(1.0f), glm::half_pi<f32>(), vec3(1, 0, 0)),
+                               paneMesh});
+
     // Pillars receding into the distance: something for the far shadow cascades to show.
     for (int i = 0; i < 8; ++i) {
         const vec3 position(i % 2 == 0 ? -6.0f : 6.0f, 1.5f, -4.0f - static_cast<f32>(i / 2) * 7.0f);
@@ -289,8 +316,9 @@ bool Sandbox::onInit(runtime::Engine& engine)
     const bool capturing = engine.desc().capture.enabled();
     if (options.stressGrid > 0) {
         buildStressScene(engine, options.stressGrid);
-    } else if (!(fs::exists(options.scenePath) && !capturing && world.scene().loadFile(options.scenePath))) {
-        buildDefaultScene(engine); // automated captures always use the default scene
+    } else if (!(fs::exists(options.scenePath) && (!capturing || options.sceneGiven) &&
+                 world.scene().loadFile(options.scenePath))) {
+        buildDefaultScene(engine); // automated captures use the default scene unless --scene names one
     }
     if (options.sun) {
         setSunAngles(world.scene(), (*options.sun)[0], (*options.sun)[1]);

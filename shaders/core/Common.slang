@@ -15,6 +15,7 @@ struct Vertex {
 
 static const uint MATERIAL_ALPHA_MASK = 1;
 static const uint MATERIAL_DOUBLE_SIDED = 2;
+static const uint MATERIAL_BLEND = 4; // alpha blended: drawn sorted, after the opaque surfaces
 
 struct Material {
     float4 baseColorFactor;
@@ -144,6 +145,8 @@ static const uint BIN_DOUBLE_SIDED = 1;
 static const uint BIN_MASKED = 2;       // alpha tested, double-sided
 static const uint CAMERA_BINS = 3;
 static const uint SHADOW_BINS = 2;      // shadows draw both sides anyway: opaque + masked
+// Blended draws sit after every binned draw in the Draw array: they're never GPU culled, never in
+// the depth/visibility passes or the shadows. The transparent pass draws them sorted (mesh.slang).
 
 // One mesh primitive placed in the world: everything culling and drawing it needs.
 // The CPU writes the array every frame; culling shaders turn it into draw lists.

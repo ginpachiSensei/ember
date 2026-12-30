@@ -152,6 +152,10 @@ struct RenderStats {
     u32 meshletsBackfacing = 0;
     u32 meshletsOccluded = 0;
     u32 triangles = 0;
+
+    // Alpha-blended draws: culled and sorted on the CPU, this frame.
+    u32 transparentDraws = 0; // in the scene
+    u32 transparentDrawn = 0; // in the camera frustum
 };
 
 struct RendererDesc {

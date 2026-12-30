@@ -23,6 +23,8 @@ struct ShadingPoint {
     uint cluster;  // debug views: an id per meshlet (or per draw)
     uint triangle; // debug views: an id per triangle (or per meshlet)
     uint lodLevel; // debug views: the meshlet's level in the LOD DAG (0 = full detail)
+    bool screenAo; // apply SSAO: it describes the opaque surface in the depth buffer, so not for
+                   // transparent surfaces in front of it
 };
 
 float4 sampleMaterial(uint texture, uint sampler, ShadingPoint p)
@@ -220,7 +222,7 @@ float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
     Texture2D<float4> aoMap = gTextures[NonUniformResourceIndex(frame.aoTexture)];
     uint aoWidth, aoHeight;
     aoMap.GetDimensions(aoWidth, aoHeight);
-    float ao = aoMap.Load(int3(min(uint2(p.pixel), uint2(aoWidth, aoHeight) - 1), 0)).r;
+    float ao = p.screenAo ? aoMap.Load(int3(min(uint2(p.pixel), uint2(aoWidth, aoHeight) - 1), 0)).r : 1.0;
 
     Surface s;
     s.baseColor = baseColor;

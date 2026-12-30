@@ -28,13 +28,8 @@ struct MainOut {
     float2 velocity : SV_Target1; // uv-space motion since last frame (TAA)
 };
 
-[shader("fragment")]
-MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
+ShadingPoint shadingPoint(VSOut input, bool frontFace)
 {
-    FrameData frame = *pc.frame;
-    Draw draw = pc.draws[input.drawIndex];
-    Material m = draw.materials[draw.materialIndex];
-
     ShadingPoint p;
     p.worldPos = input.worldPos;
     p.posDx = ddx(input.worldPos);
@@ -50,6 +45,24 @@ MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
     p.cluster = input.cluster;
     p.triangle = input.cluster; // no triangle ids here: the Triangles view shows meshlets
     p.lodLevel = input.lodLevel;
+    p.screenAo = true;
+    return p;
+}
+
+float2 motionVector(VSOut input)
+{
+    float2 curr = input.currClip.xy / input.currClip.w;
+    float2 prev = input.prevClip.xy / input.prevClip.w;
+    return (curr - prev) * float2(0.5, -0.5);
+}
+
+[shader("fragment")]
+MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
+{
+    FrameData frame = *pc.frame;
+    Draw draw = pc.draws[input.drawIndex];
+    Material m = draw.materials[draw.materialIndex];
+    ShadingPoint p = shadingPoint(input, frontFace);
 
     if ((m.flags & MATERIAL_ALPHA_MASK) != 0 &&
         sampleMaterial(m.baseColorTexture, frame.linearSampler, p).a * m.baseColorFactor.a < m.alphaCutoff) {
@@ -58,9 +71,37 @@ MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
 
     MainOut o;
     o.color = float4(shadePoint(frame, m, p), 1.0);
-    float2 curr = input.currClip.xy / input.currClip.w;
-    float2 prev = input.prevClip.xy / input.prevClip.w;
-    o.velocity = (curr - prev) * float2(0.5, -0.5);
+    o.velocity = motionVector(input);
+    return o;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transparent pass: alpha-blended materials, drawn back to front over the shaded opaque image.
+// ---------------------------------------------------------------------------------------------
+
+// Blended with (src alpha, 1 - src alpha) into both targets. The color takes the material's alpha
+// (glTF: coverage). The motion vector takes alpha 0 or 1: a mostly opaque surface (alpha >= 0.5)
+// replaces the background's motion with its own, so TAA reprojects what you mostly see; fainter
+// ones keep the background's. (The velocity target has no alpha channel; blending still uses the
+// shader's alpha.)
+struct TransparentOut {
+    float4 color : SV_Target0;
+    float4 velocity : SV_Target1;
+};
+
+[shader("fragment")]
+TransparentOut psTransparent(VSOut input, bool frontFace : SV_IsFrontFace)
+{
+    FrameData frame = *pc.frame;
+    Draw draw = pc.draws[input.drawIndex];
+    Material m = draw.materials[draw.materialIndex];
+    ShadingPoint p = shadingPoint(input, frontFace);
+    p.screenAo = false;
+
+    float alpha = saturate(sampleMaterial(m.baseColorTexture, frame.linearSampler, p).a * m.baseColorFactor.a);
+    TransparentOut o;
+    o.color = float4(shadePoint(frame, m, p), alpha);
+    o.velocity = float4(motionVector(input), 0.0, alpha >= 0.5 ? 1.0 : 0.0);
     return o;
 }
 
@@ -74,6 +115,20 @@ DepthOut vsDepth(uint vertexId : SV_VulkanVertexID, uint drawIndex : SV_VulkanIn
 {
     Draw draw = pc.draws[drawIndex];
     return depthVertex(draw, pullVertex(draw, vertexId), drawIndex);
+}
+
+// Alpha-blended materials in the shadow cascades: a dithered alpha test, so a surface with alpha a
+// blocks about a of the light once the shadow filter (and TAA, as the pattern changes every frame)
+// average the dither out. Glass casts a lighter shadow than stone.
+[shader("fragment")]
+void psShadowBlend(DepthOut input)
+{
+    Draw draw = pc.draws[input.drawIndex];
+    Material m = draw.materials[draw.materialIndex];
+    float alpha = sampleTexture(m.baseColorTexture, pc.frame->linearSampler, input.uv).a * m.baseColorFactor.a;
+    if (alpha <= interleavedGradientNoise(input.position.xy, pc.frame->frameIndex)) {
+        discard;
+    }
 }
 
 // Only used for alpha-masked materials (leaves, fences), so their holes stay open.
