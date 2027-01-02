@@ -75,7 +75,7 @@ A module depends only on modules below it.
 
 **Editing live** is easier than writing the file by hand: `launch` a sandbox, use `describe_components`,
 `list_entities`, `create_entity` and `set_component`, check with `live_screenshot`, then `save_scene` and `stop`.
-There is no undo, and unsaved edits are lost on `stop`. New methods go in `engine/runtime/src/RemoteScene.cpp`
+`import_model` brings in new models, and `gpu_stats` measures. There is no undo, and unsaved edits are lost on `stop`. New methods go in `engine/runtime/src/RemoteScene.cpp`
 (only needs the scene; add a test) or `RemoteControl.cpp` (needs the engine), plus a tool in `tools/mcp/ember_mcp.py`.
 
 ## Traps

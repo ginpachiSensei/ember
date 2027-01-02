@@ -267,7 +267,7 @@ bool AssetManager::runCooker(const std::string& source)
     return true;
 }
 
-bool AssetManager::importFile(const fs::path& file)
+bool AssetManager::importFile(const fs::path& file, u32 owner)
 {
     if (m_desc.cookerExe.empty()) {
         EMBER_LOG_ERROR("Can't import {}: importing needs the cooker (development builds)", file.string());
@@ -281,9 +281,10 @@ bool AssetManager::importFile(const fs::path& file)
     // Jobs capture only plain values, so the path travels on the heap (like LoadJob).
     auto* path = new fs::path(file);
     m_jobs.run(
-        [this, path] {
+        [this, path, owner] {
             EMBER_PROFILE_SCOPE("Import asset");
             ImportResult result = importOnWorker(*path);
+            result.owner = owner;
             delete path;
             std::lock_guard lock(m_importsMutex);
             m_finishedImports.push_back(std::move(result));
@@ -292,9 +293,17 @@ bool AssetManager::importFile(const fs::path& file)
     return true;
 }
 
-std::vector<ImportResult> AssetManager::takeImports()
+std::vector<ImportResult> AssetManager::takeImports(u32 owner)
 {
-    return std::exchange(m_imports, {});
+    std::vector<ImportResult> mine;
+    std::erase_if(m_imports, [&](ImportResult& result) {
+        if (result.owner != owner) {
+            return false;
+        }
+        mine.push_back(std::move(result));
+        return true;
+    });
+    return mine;
 }
 
 // Worker thread: touches only the file system and the cooker, never the manifest in memory.

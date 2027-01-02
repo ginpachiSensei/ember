@@ -26,6 +26,7 @@ if(EMBER_BUILD_TESTS)
         tests/MemoryTests.cpp
         tests/JobsTests.cpp
         tests/ReflectTests.cpp
+        tests/LogTests.cpp
     )
     target_link_libraries(ember_core_tests PRIVATE ember::core doctest::doctest)
     ember_configure_target(ember_core_tests "tests")
