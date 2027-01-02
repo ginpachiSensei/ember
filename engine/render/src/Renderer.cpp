@@ -83,6 +83,7 @@ struct GpuPrimitive {
     u32 firstMeshlet;
     u32 meshletCount;    // level 0 (full detail)
     u32 lodMeshletCount; // every LOD level
+    u32 vertexCount;
 };
 
 struct GpuModel {
@@ -98,6 +99,11 @@ struct GpuModel {
     std::vector<asset::Mesh> meshes;
     std::vector<asset::Instance> instances;
     std::vector<u32> materialFlags;
+    // Skinned models: joint weights per vertex, and what the draw list needs from the rig.
+    BufferHandle skinVertices;
+    std::vector<asset::Skin> skins;
+    std::vector<vec4> jointBounds; // per joint, mesh space (see asset::Rig::jointBounds)
+    u32 rigNodes = 0;              // a pose starts with this many node matrices
     vec3 boundsMin{0.0f};
     vec3 boundsMax{0.0f};
     SyncPoint upload;      // the transfer-queue copy of its data
@@ -107,13 +113,23 @@ struct GpuModel {
 void destroyModelResources(Device& device, GpuModel& model)
 {
     for (BufferHandle buffer : {model.vertices, model.indices, model.materials, model.meshlets, model.meshletVertices,
-                                model.meshletTriangles, model.meshletLods}) {
+                                model.meshletTriangles, model.meshletLods, model.skinVertices}) {
         device.destroyBuffer(buffer);
     }
     for (TextureHandle texture : model.textures) {
         device.destroyTexture(texture);
     }
 }
+
+// One skinning dispatch: one primitive of one skinned instance (see skinning.slang).
+struct SkinJob {
+    u64 source;         // bind-pose vertices
+    u64 skin;           // joint weights
+    u32 jointOffset;    // matrices into this frame's joint buffer
+    u32 prevJointOffset;
+    u32 targetOffset;   // vertices into this frame's skinned vertex buffers
+    u32 vertexCount;
+};
 
 // This frame's Draw array (see gpu::Draw), written by buildDrawList.
 // Binned draws come first (the GPU culls them): [0, count). Blended ones follow them:
@@ -167,6 +183,7 @@ struct Pipelines {
     PipelineHandle bloomUp;
     PipelineHandle exposure;
     PipelineHandle resolve; // material resolve (visibility buffer)
+    PipelineHandle skinning;
     // Transparent pass (vertex shaders on every GPU): [0] front faces, [1] back faces (drawn first for
     // double-sided materials, so a glass sphere's far side shows through its near side).
     std::array<PipelineHandle, 2> transparent;
@@ -181,7 +198,7 @@ struct Pipelines {
                           &iblIrradiance,   &iblPrefilter,    &iblBrdfLut,       &iblDownsample,    &cullLights,
                           &viewDepth,       &ssao,            &ssaoBlur,         &taa,              &bloomDown,
                           &bloomUp,         &exposure,        &resolve,          &transparent[0],   &transparent[1],
-                          &shadowTransparent};
+                          &shadowTransparent, &skinning};
     }
     auto meshShading()
     {
@@ -305,6 +322,20 @@ struct Renderer::Impl {
     std::array<BufferHandle, kFramesInFlight> lightBuffers;
     std::array<BufferHandle, kFramesInFlight> drawBuffers; // gpu::Draw array
     std::array<u32, kFramesInFlight> drawCapacity{};
+    // Skinning, per frame slot: joint matrices (CPU written), skinned vertices and last frame's
+    // positions (GPU written by the skinning pass, read by every geometry pass).
+    std::array<BufferHandle, kFramesInFlight> jointBuffers;
+    std::array<u64, kFramesInFlight> jointCapacity{};
+    std::array<BufferHandle, kFramesInFlight> skinnedVertexBuffers;
+    std::array<BufferHandle, kFramesInFlight> skinnedPrevBuffers;
+    std::array<u64, kFramesInFlight> skinnedCapacity{}; // vertices
+    std::vector<SkinJob> skinJobs;  // this frame's
+    std::vector<mat4> jointPalette; // this frame's joint matrices, current and previous, per job group
+    u32 skinnedVertexCount = 0;
+    // Last frame's poses (RenderScene::poses) by instance id, for skinned motion vectors.
+    std::vector<mat4> prevPoses;
+    std::unordered_map<u64, u32> prevPoseOffsets;
+    std::unordered_map<u64, u32> currentPoseOffsets;
     std::array<BufferHandle, kFramesInFlight> viewBuffers; // gpu::CullView: camera, then each cascade
     // Culling stats copied back to the CPU; read when the frame slot comes around again.
     std::array<BufferHandle, kFramesInFlight> statsReadback;
@@ -437,7 +468,8 @@ void Renderer::Impl::shutdown()
     }
     models.forEach([&](GpuModel& model) { destroyModelResources(device, model); });
     destroyPipelines(pipelines);
-    for (auto* buffers : {&frameBuffers, &lightBuffers, &drawBuffers, &viewBuffers, &statsReadback}) {
+    for (auto* buffers : {&frameBuffers, &lightBuffers, &drawBuffers, &viewBuffers, &statsReadback, &jointBuffers,
+                          &skinnedVertexBuffers, &skinnedPrevBuffers}) {
         for (BufferHandle buffer : *buffers) {
             device.destroyBuffer(buffer);
         }
@@ -513,8 +545,9 @@ bool Renderer::Impl::createPipelines()
     const std::vector<u32>& cull = shaders.get("cull");
     const std::vector<u32>& hiz = shaders.get("hiz");
     const std::vector<u32>& resolve = shaders.get("material_resolve");
-    for (const std::vector<u32>* code :
-         {&mesh, &sky, &tonemap, &ibl, &lighting, &ssao, &taa, &bloom, &exposureShader, &cull, &hiz, &resolve}) {
+    const std::vector<u32>& skinning = shaders.get("skinning");
+    for (const std::vector<u32>* code : {&mesh, &sky, &tonemap, &ibl, &lighting, &ssao, &taa, &bloom, &exposureShader,
+                                         &cull, &hiz, &resolve, &skinning}) {
         if (code->empty()) {
             return false;
         }
@@ -698,6 +731,7 @@ bool Renderer::Impl::createPipelines()
     p.bloomUp = device.createComputePipeline({{bloom, "csUpsample"}, "Bloom upsample"});
     p.exposure = device.createComputePipeline({{exposureShader, "csExposure"}, "Auto exposure"});
     p.resolve = device.createComputePipeline({{resolve, "csResolve"}, "Material resolve"});
+    p.skinning = device.createComputePipeline({{skinning, "csSkin"}, "Skinning"});
 
     const auto required = p.required();
     const auto meshPipelines = p.meshShading();
@@ -852,14 +886,22 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
     auto blended = [](const GpuModel& model, const GpuPrimitive& prim) {
         return !model.materialFlags.empty() && (model.materialFlags[prim.material] & gpu::kMaterialBlend) != 0;
     };
+    // A model instance is skinned when its node has a skin and the scene instance brought a pose.
+    auto skinnedNode = [](const GpuModel& model, const RenderInstance& instance, const asset::Instance& node) {
+        return instance.pose != kNoPose && model.skinVertices.isValid() && node.skin >= 0 &&
+               static_cast<usize>(node.skin) < model.skins.size();
+    };
     u32 count = 0;
     u32 transparent = 0;
+    u64 skinnedVertices = 0;
     for (const RenderInstance& instance : scene.instances) {
         if (const GpuModel* model = models.get(instance.model); model && model->resident) {
             for (const asset::Instance& node : model->instances) {
                 const asset::Mesh& mesh = model->meshes[node.mesh];
+                const bool skinned = skinnedNode(*model, instance, node);
                 for (u32 p = mesh.firstPrimitive; p < mesh.firstPrimitive + mesh.primitiveCount; ++p) {
                     (blended(*model, model->primitives[p]) ? transparent : count) += 1;
+                    skinnedVertices += skinned ? model->primitives[p].vertexCount : 0;
                 }
             }
         }
@@ -867,11 +909,34 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
     const BufferHandle buffer = drawBuffer(count + transparent);
     auto* draws = static_cast<gpu::Draw*>(device.mappedData(buffer));
 
+    // Skinned vertex buffers for this frame slot, sized before any draw points into them.
+    const u32 slot = device.frameIndex();
+    skinJobs.clear();
+    jointPalette.clear();
+    skinnedVertexCount = static_cast<u32>(skinnedVertices);
+    u64 skinnedBase = 0;
+    u64 skinnedPrevBase = 0;
+    if (skinnedVertices > 0) {
+        if (skinnedVertices > skinnedCapacity[slot] || !skinnedVertexBuffers[slot].isValid()) {
+            device.destroyBuffer(skinnedVertexBuffers[slot]);
+            device.destroyBuffer(skinnedPrevBuffers[slot]);
+            skinnedCapacity[slot] = std::max<u64>(skinnedVertices + skinnedVertices / 2, 4096);
+            skinnedVertexBuffers[slot] = device.createBuffer(
+                {.size = skinnedCapacity[slot] * sizeof(asset::Vertex), .usage = BufferUsage::Storage, .debugName = "Skinned vertices"});
+            skinnedPrevBuffers[slot] = device.createBuffer(
+                {.size = skinnedCapacity[slot] * sizeof(vec4), .usage = BufferUsage::Storage, .debugName = "Skinned previous positions"});
+        }
+        skinnedBase = device.deviceAddress(skinnedVertexBuffers[slot]);
+        skinnedPrevBase = device.deviceAddress(skinnedPrevBuffers[slot]);
+    }
+
     DrawListInfo info;
     currentTransforms.clear();
+    currentPoseOffsets.clear();
     transparentDraws.clear();
-    u32 i = 0;     // next binned draw
-    u32 t = count; // next blended draw
+    u32 i = 0;             // next binned draw
+    u32 t = count;         // next blended draw
+    u32 skinnedCursor = 0; // next skinned vertex
     for (const RenderInstance& instance : scene.instances) {
         const GpuModel* model = models.get(instance.model);
         if (!model || !model->resident) {
@@ -892,17 +957,74 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
         const u64 meshletVertices = device.deviceAddress(model->meshletVertices);
         const u64 meshletTriangles = device.deviceAddress(model->meshletTriangles);
         const u64 meshletLods = device.deviceAddress(model->meshletLods);
+        const u64 skinWeights = model->skinVertices.isValid() ? device.deviceAddress(model->skinVertices) : 0;
+
+        // Animated: node matrices (and joint matrices) from this frame's pose, and last frame's
+        // pose of the same instance for the motion vectors.
+        const u32 poseSize = model->rigNodes + static_cast<u32>(model->jointBounds.size());
+        const bool posed = instance.pose != kNoPose && model->rigNodes > 0 &&
+                           u64(instance.pose) + poseSize <= scene.poses.size();
+        const mat4* pose = posed ? scene.poses.data() + instance.pose : nullptr;
+        const mat4* prevPose = pose;
+        if (posed && instance.id != 0) {
+            currentPoseOffsets[instance.id] = instance.pose;
+            if (const auto it = prevPoseOffsets.find(instance.id);
+                it != prevPoseOffsets.end() && u64(it->second) + poseSize <= prevPoses.size()) {
+                prevPose = prevPoses.data() + it->second;
+            }
+        }
+
         for (const asset::Instance& node : model->instances) {
-            const mat4 world = instance.transform * node.transform;
-            const mat4 prevWorld = previous * node.transform;
+            const bool skinned = posed && skinnedNode(*model, instance, node);
+            // glTF: a skinned mesh ignores its node; the joints place its vertices in model space.
+            mat4 nodeMatrix = skinned ? mat4(1.0f) : node.transform;
+            mat4 prevNodeMatrix = nodeMatrix;
+            if (posed && !skinned && node.node < model->rigNodes) {
+                nodeMatrix = pose[node.node];
+                prevNodeMatrix = prevPose[node.node];
+            }
+            const mat4 world = instance.transform * nodeMatrix;
+            const mat4 prevWorld = previous * prevNodeMatrix;
             const f32 maxScale = std::sqrt(std::max({glm::dot(vec3(world[0]), vec3(world[0])),
                                                      glm::dot(vec3(world[1]), vec3(world[1])),
                                                      glm::dot(vec3(world[2]), vec3(world[2]))}));
+
+            // Skinned: copy this frame's and last frame's joint matrices for the skinning pass, and
+            // bound the posed mesh by its joints' spheres (asset::skinnedBounds, inlined).
+            u32 jointOffset = 0;
+            u32 prevJointOffset = 0;
+            vec3 skinMin(std::numeric_limits<f32>::max());
+            vec3 skinMax(std::numeric_limits<f32>::lowest());
+            if (skinned) {
+                const asset::Skin& skin = model->skins[static_cast<usize>(node.skin)];
+                const mat4* joints = pose + model->rigNodes + skin.firstJoint;
+                const mat4* prevJoints = prevPose + model->rigNodes + skin.firstJoint;
+                jointOffset = static_cast<u32>(jointPalette.size());
+                jointPalette.insert(jointPalette.end(), joints, joints + skin.jointCount);
+                prevJointOffset = static_cast<u32>(jointPalette.size());
+                jointPalette.insert(jointPalette.end(), prevJoints, prevJoints + skin.jointCount);
+                for (u32 j = 0; j < skin.jointCount; ++j) {
+                    const vec4 sphere = model->jointBounds[skin.firstJoint + j];
+                    if (sphere.w < 0.0f) {
+                        continue;
+                    }
+                    const mat4& m = joints[j];
+                    const vec3 c = vec3(m * vec4(vec3(sphere), 1.0f));
+                    const f32 s = std::sqrt(std::max({glm::dot(vec3(m[0]), vec3(m[0])), glm::dot(vec3(m[1]), vec3(m[1])),
+                                                      glm::dot(vec3(m[2]), vec3(m[2]))}));
+                    skinMin = glm::min(skinMin, c - vec3(sphere.w * s));
+                    skinMax = glm::max(skinMax, c + vec3(sphere.w * s));
+                }
+            }
+            const bool skinBoundsValid = skinned && skinMin.x <= skinMax.x;
+
             const asset::Mesh& mesh = model->meshes[node.mesh];
             for (u32 p = mesh.firstPrimitive; p < mesh.firstPrimitive + mesh.primitiveCount; ++p) {
                 const GpuPrimitive& prim = model->primitives[p];
-                const vec3 center = (prim.boundsMin + prim.boundsMax) * 0.5f;
-                const f32 radius = glm::length(prim.boundsMax - prim.boundsMin) * 0.5f * maxScale;
+                const vec3 boundsMin = skinBoundsValid ? skinMin : prim.boundsMin;
+                const vec3 boundsMax = skinBoundsValid ? skinMax : prim.boundsMax;
+                const vec3 center = (boundsMin + boundsMax) * 0.5f;
+                const f32 radius = glm::length(boundsMax - boundsMin) * 0.5f * maxScale;
                 const u32 flags = model->materialFlags.empty() ? 0u : model->materialFlags[prim.material];
                 const bool isBlended = (flags & gpu::kMaterialBlend) != 0;
 
@@ -928,6 +1050,22 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                                                               : gpu::kBinOpaque;
                 d.maxScale = maxScale;
                 d.lodMeshletCount = prim.lodMeshletCount;
+                d.prevPositions = 0;
+                d.flags = 0;
+                d.pad = 0;
+                if (skinned) {
+                    // Point the draw at this primitive's range of the skinned buffers, offset so that
+                    // the absolute vertex indices (index + firstVertex, meshlet vertices) still work.
+                    const u32 target = skinnedCursor;
+                    skinnedCursor += prim.vertexCount;
+                    skinJobs.push_back({vertices + u64(prim.firstVertex) * sizeof(asset::Vertex),
+                                        skinWeights + u64(prim.firstVertex) * sizeof(asset::SkinVertex), jointOffset,
+                                        prevJointOffset, target, prim.vertexCount});
+                    d.vertices = skinnedBase + u64(target) * sizeof(asset::Vertex) - u64(prim.firstVertex) * sizeof(asset::Vertex);
+                    d.prevPositions = skinnedPrevBase + u64(target) * sizeof(vec4) - u64(prim.firstVertex) * sizeof(vec4);
+                    d.flags = gpu::kDrawFlagSkinned;
+                    d.lodMeshletCount = prim.meshletCount; // level 0 only: the DAG is bind pose
+                }
                 if (isBlended) {
                     transparentDraws.push_back(
                         {drawIndex, prim.indexCount, d.sphere, (flags & gpu::kMaterialDoubleSided) != 0});
@@ -935,12 +1073,26 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                 }
                 info.taskItems += (prim.meshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
                 info.meshlets += prim.meshletCount;
-                info.lodTaskItems += (prim.lodMeshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
-                info.lodMeshlets += prim.lodMeshletCount;
+                info.lodTaskItems += (d.lodMeshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
+                info.lodMeshlets += d.lodMeshletCount;
             }
         }
     }
     std::swap(prevTransforms, currentTransforms);
+    std::swap(prevPoseOffsets, currentPoseOffsets);
+    prevPoses.assign(scene.poses.begin(), scene.poses.end());
+
+    // This frame's joint matrices, where the skinning pass reads them.
+    if (!jointPalette.empty()) {
+        const u64 bytes = jointPalette.size() * sizeof(mat4);
+        if (bytes > jointCapacity[slot] || !jointBuffers[slot].isValid()) {
+            device.destroyBuffer(jointBuffers[slot]);
+            jointCapacity[slot] = std::max<u64>(bytes + bytes / 2, 64 * sizeof(mat4));
+            jointBuffers[slot] = device.createBuffer(
+                {.size = jointCapacity[slot], .usage = BufferUsage::Storage, .memory = MemoryType::Upload, .debugName = "Joint matrices"});
+        }
+        std::memcpy(device.mappedData(jointBuffers[slot]), jointPalette.data(), bytes);
+    }
     info.count = count;
     info.transparent = transparent;
     return info;
@@ -970,6 +1122,9 @@ void Renderer::Impl::writeCapture()
                        s.transparentDraws > 0 ? std::format(", {} of {} transparent drawn", s.transparentDrawn,
                                                             s.transparentDraws)
                                               : std::string());
+        if (s.skinnedDraws > 0) {
+            EMBER_LOG_INFO("Skinned: {} draws, {} vertices", s.skinnedDraws, s.skinnedVertices);
+        }
     }
     capturePending = false;
     capturePath.clear();
@@ -1061,6 +1216,12 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
     gpuModel.meshletVertices = uploadArray(meshletSource->meshletVertices, "Model meshlet vertices");
     gpuModel.meshletTriangles = uploadArray(meshletSource->meshletTriangles, "Model meshlet triangles");
     gpuModel.meshletLods = uploadArray(meshletSource->meshletLods, "Model meshlet LODs");
+    if (model.rig.skinned() && model.skinVertices.size() == model.vertices.size()) {
+        gpuModel.skinVertices = uploadArray(model.skinVertices, "Model skin weights");
+        gpuModel.skins = model.rig.skins;
+        gpuModel.jointBounds = model.rig.jointBounds;
+    }
+    gpuModel.rigNodes = static_cast<u32>(model.rig.nodes.size());
 
     // Textures: full mip chains so distant surfaces don't shimmer. Cooked images already carry them
     // (sRGB-correct); others get them built on the CPU here, since the transfer queue can't blit.
@@ -1139,7 +1300,7 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
 
     for (const asset::Primitive& p : meshletSource->primitives) {
         gpuModel.primitives.push_back({p.firstIndex, p.indexCount, p.firstVertex, p.material, p.boundsMin, p.boundsMax,
-                                       p.firstMeshlet, p.meshletCount, p.lodMeshletCount});
+                                       p.firstMeshlet, p.meshletCount, p.lodMeshletCount, p.vertexCount});
     }
     gpuModel.meshes = model.meshes;
     gpuModel.instances = model.instances;
@@ -1481,6 +1642,46 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     const RGTexture brdfLut = graph.importTexture("BRDF LUT", r.brdfLut);
     const RGTexture environment = graph.importTexture("Environment", r.environment);
     const RGBuffer lightBuffer = graph.importBuffer("Lights", r.lightBuffers[slot]);
+
+    // Skinning: first, so every geometry pass below reads this frame's skinned vertices (they say so
+    // with readSkinned, and the graph places the barrier).
+    RGBuffer skinnedVertices;
+    RGBuffer skinnedPrev;
+    if (!r.skinJobs.empty()) {
+        skinnedVertices = graph.importBuffer("Skinned vertices", r.skinnedVertexBuffers[slot]);
+        skinnedPrev = graph.importBuffer("Skinned previous positions", r.skinnedPrevBuffers[slot]);
+        const u64 joints = device.deviceAddress(r.jointBuffers[slot]);
+        graph.addPass("Skinning", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.write(skinnedVertices);
+                          b.write(skinnedPrev);
+                      },
+                      [rp, skinnedVertices, skinnedPrev, joints](RGContext& ctx) {
+                          ctx.cmd.bindPipeline(rp->pipelines.skinning);
+                          const u64 target = ctx.address(skinnedVertices);
+                          const u64 prevTarget = ctx.address(skinnedPrev);
+                          for (const SkinJob& job : rp->skinJobs) {
+                              gpu::SkinPush push{};
+                              push.source = job.source;
+                              push.skin = job.skin;
+                              push.joints = joints + u64(job.jointOffset) * sizeof(mat4);
+                              push.prevJoints = joints + u64(job.prevJointOffset) * sizeof(mat4);
+                              push.target = target + u64(job.targetOffset) * sizeof(asset::Vertex);
+                              push.prevTarget = prevTarget + u64(job.targetOffset) * sizeof(vec4);
+                              push.vertexCount = job.vertexCount;
+                              ctx.cmd.pushConstants(push);
+                              ctx.cmd.dispatch((job.vertexCount + 63) / 64);
+                          }
+                      });
+    }
+    r.stats.skinnedDraws = static_cast<u32>(r.skinJobs.size());
+    r.stats.skinnedVertices = r.skinnedVertexCount;
+    auto readSkinned = [&](RGBuilder& b) {
+        if (skinnedVertices.isValid()) {
+            b.read(skinnedVertices);
+            b.read(skinnedPrev);
+        }
+    };
     // The procedural sky follows the sun, so re-bake when it moves (HDR environments don't care).
     if (!r.equirect.isValid() && glm::length(sunDir - r.bakedSunDirection) > 1e-4f) {
         r.environmentDirty = true;
@@ -1614,6 +1815,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       [&](RGBuilder& b) {
                           b.read(lists.args, ResourceState::IndirectArgument);
                           b.read(lists.items, itemState);
+                          readSkinned(b);
                           if (meshShaders) {
                               b.write(cullStats);
                           }
@@ -1766,6 +1968,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     graph.addPass("Shadow cascades", RGQueue::Graphics,
                   [&](RGBuilder& b) {
                       shadowAtlas = b.createTexture("Shadow atlas", {.width = atlasSize, .height = atlasSize, .format = kShadowFormat});
+                      readSkinned(b);
                       b.read(shadowLists.args, ResourceState::IndirectArgument);
                       b.read(shadowLists.items, itemState);
                       b.depthAttachment(shadowAtlas, LoadOp::Clear, 1.0f);
@@ -1809,6 +2012,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       [&](RGBuilder& b) {
                           b.read(visBuffer);
                           b.read(clusterList);
+                          readSkinned(b);
                           b.read(shadowAtlas);
                           if (ao.isValid()) {
                               b.read(ao);
@@ -1840,6 +2044,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       [&](RGBuilder& b) {
                           hdr = b.createTexture("HDR color", {.width = width, .height = height, .format = kHdrFormat});
                           velocity = b.createTexture("Motion vectors", {.width = width, .height = height, .format = kVelocityFormat});
+                          readSkinned(b);
                           b.read(shadowAtlas);
                           if (ao.isValid()) {
                               b.read(ao);
@@ -1888,6 +2093,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     if (!r.transparentVisible.empty()) {
         graph.addPass("Transparent", RGQueue::Graphics,
                       [&](RGBuilder& b) {
+                          readSkinned(b);
                           b.read(shadowAtlas);
                           if (ao.isValid()) {
                               b.read(ao); // not sampled, but the frame data points at it

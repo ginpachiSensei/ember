@@ -140,11 +140,14 @@ void csResolve(uint3 id : SV_DispatchThreadID)
     hdrOut[id.xy] = float4(shadePoint(frame, material, p), 1.0);
 
     // Motion vectors: where this surface point was last frame (its object may have moved too).
-    float3 prev0 = mul(draw.prevModel, float4(v0.position, 1.0)).xyz;
-    float3 prev1 = mul(draw.prevModel, float4(v1.position, 1.0)).xyz;
-    float3 prev2 = mul(draw.prevModel, float4(v2.position, 1.0)).xyz;
+    float3 prev0 = mul(draw.prevModel, float4(previousPosition(draw, meshletVertexIndex(draw, m, corner.x), v0.position), 1.0)).xyz;
+    float3 prev1 = mul(draw.prevModel, float4(previousPosition(draw, meshletVertexIndex(draw, m, corner.y), v1.position), 1.0)).xyz;
+    float3 prev2 = mul(draw.prevModel, float4(previousPosition(draw, meshletVertexIndex(draw, m, corner.z), v2.position), 1.0)).xyz;
     float4 currClip = mul(frame.viewProjNoJitter, float4(p.worldPos, 1.0));
     float4 prevClip = mul(frame.prevViewProjNoJitter, float4(interpolate(b.value, prev0, prev1, prev2), 1.0));
     float2 motion = (currClip.xy / currClip.w - prevClip.xy / prevClip.w) * float2(0.5, -0.5);
     velocityOut[id.xy] = float4(motion, 0.0, 0.0);
+    if (frame.debugView == DEBUG_VIEW_MOTION) {
+        hdrOut[id.xy] = float4(motionColor(frame, motion), 1.0);
+    }
 }

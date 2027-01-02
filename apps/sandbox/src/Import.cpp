@@ -88,6 +88,15 @@ void Sandbox::updateImports(runtime::Engine& engine)
         if (!engine.world().modelBounds(engine.renderer(), p.model, boundsMin, boundsMax)) {
             return false; // still loading
         }
+        // Animated models start playing their first clip.
+        if (const asset::Rig* rig = engine.world().rig(p.model); rig && !rig->animations.empty()) {
+            scene.registry().emplace_or_replace<scene::Animator>(p.entity);
+            const std::string message = std::format("{}: playing '{}' ({} clip{})", scene.name(p.entity),
+                                                    rig->animations[0].name, rig->animations.size(),
+                                                    rig->animations.size() == 1 ? "" : "s");
+            EMBER_LOG_INFO("{}", message);
+            addImportMessage(message);
+        }
         const vec3 size = boundsMax - boundsMin;
         const f32 extent = std::max({size.x, size.y, size.z});
         const f32 scale = extent > 0.0f && (extent > kMaxNaturalSize || extent < kMinNaturalSize) ? kFitSize / extent : 1.0f;

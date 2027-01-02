@@ -102,6 +102,54 @@ struct MaterialData {
 struct MeshData {
     u32 firstPrimitive, primitiveCount;
 };
+struct AnimationData {
+    f32 duration;
+    u32 firstChannel, channelCount;
+};
+
+// Every index in the rig points inside its arrays, so animation code can trust it.
+bool rigValid(const Model& model)
+{
+    const Rig& rig = model.rig;
+    const usize nodes = rig.nodes.size();
+    for (usize i = 0; i < nodes; ++i) {
+        if (rig.nodes[i].parent >= static_cast<i32>(i)) {
+            return false; // parents first
+        }
+    }
+    if (rig.inverseBindMatrices.size() != rig.joints.size() || rig.jointBounds.size() != rig.joints.size()) {
+        return false;
+    }
+    for (u32 joint : rig.joints) {
+        if (joint >= nodes) {
+            return false;
+        }
+    }
+    for (const Skin& s : rig.skins) {
+        if (u64(s.firstJoint) + s.jointCount > rig.joints.size()) {
+            return false;
+        }
+    }
+    for (const AnimationChannel& c : rig.channels) {
+        const u64 values = u64(c.keyCount) * (c.interpolation == Interpolation::CubicSpline ? 3 : 1);
+        if (c.node >= nodes || u64(c.firstKey) + c.keyCount > rig.times.size() ||
+            u64(c.firstValue) + values > rig.values.size()) {
+            return false;
+        }
+    }
+    for (const Animation& a : rig.animations) {
+        if (u64(a.firstChannel) + a.channelCount > rig.channels.size()) {
+            return false;
+        }
+    }
+    for (const Instance& instance : model.instances) {
+        if ((nodes > 0 && instance.node >= nodes) ||
+            (instance.skin != kNoSkin && (instance.skin < 0 || static_cast<usize>(instance.skin) >= rig.skins.size()))) {
+            return false;
+        }
+    }
+    return model.skinVertices.empty() || model.skinVertices.size() == model.vertices.size();
+}
 
 } // namespace
 
@@ -178,6 +226,22 @@ bool writeCookedModel(const std::filesystem::path& path, const Model& model)
     w.array(model.meshletVertices);
     w.array(model.meshletTriangles);
     w.array(model.meshletLods);
+
+    const Rig& rig = model.rig;
+    w.array(rig.nodes);
+    w.array(rig.skins);
+    w.array(rig.joints);
+    w.array(rig.inverseBindMatrices);
+    w.array(rig.jointBounds);
+    w.array(rig.channels);
+    w.array(rig.times);
+    w.array(rig.values);
+    w.value(static_cast<u32>(rig.animations.size()));
+    for (const Animation& a : rig.animations) {
+        w.value(AnimationData{a.duration, a.firstChannel, a.channelCount});
+        w.string(a.name);
+    }
+    w.array(model.skinVertices);
     if (!w.ok()) {
         EMBER_LOG_ERROR("Failed writing {}", path.string());
     }
@@ -240,7 +304,23 @@ std::optional<Model> readCookedModel(const std::filesystem::path& path)
     r.array(model.meshletVertices);
     r.array(model.meshletTriangles);
     r.array(model.meshletLods);
-    if (!r.ok()) {
+
+    Rig& rig = model.rig;
+    r.array(rig.nodes);
+    r.array(rig.skins);
+    r.array(rig.joints);
+    r.array(rig.inverseBindMatrices);
+    r.array(rig.jointBounds);
+    r.array(rig.channels);
+    r.array(rig.times);
+    r.array(rig.values);
+    const u32 animationCount = r.value<u32>();
+    for (u32 i = 0; i < animationCount && r.ok(); ++i) {
+        const auto d = r.value<AnimationData>();
+        rig.animations.push_back({r.string(), d.duration, d.firstChannel, d.channelCount});
+    }
+    r.array(model.skinVertices);
+    if (!r.ok() || !rigValid(model)) {
         EMBER_LOG_ERROR("{} is truncated or corrupt", path.string());
         return std::nullopt;
     }

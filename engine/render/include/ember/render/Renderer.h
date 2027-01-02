@@ -38,10 +38,16 @@ struct DirectionalLight {
 struct ModelTag;
 using ModelHandle = Handle<ModelTag>;
 
+inline constexpr u32 kNoPose = 0xffffffffu;
+
 struct RenderInstance {
     ModelHandle model;
     mat4 transform{1.0f};
     u64 id = 0; // stable across frames (e.g. the entity), for motion vectors; 0 = no motion
+    // Animated models: where this instance's pose starts in RenderScene::poses. The pose is the
+    // model-space matrix of every node of the model's rig, then the joint matrices of every skin
+    // (skin s at nodeCount + skins[s].firstJoint). kNoPose: the cooked rest pose.
+    u32 pose = kNoPose;
 };
 
 enum class LightType : u32 { Point, Spot };
@@ -65,6 +71,7 @@ struct RenderScene {
     DirectionalLight sun;
     std::vector<RenderInstance, memory::TrackedAllocator<RenderInstance, memory::Tag::Render>> instances;
     std::vector<LocalLight, memory::TrackedAllocator<LocalLight, memory::Tag::Render>> lights;
+    std::vector<mat4, memory::TrackedAllocator<mat4, memory::Tag::Render>> poses; // see RenderInstance::pose
 };
 
 enum class Tonemapper : u32 { None, Reinhard, Aces, AgX, PbrNeutral };
@@ -82,6 +89,7 @@ enum class DebugView : u32 {
     Meshlets,        // a color per meshlet (mesh shaders) or per draw (indirect draws)
     Triangles,       // a color per triangle (visibility buffer; forward shows meshlets)
     LodLevels,       // a color per cluster LOD level (grey = full detail)
+    MotionVectors,   // screen motion since last frame: grey = still, red/green = x/y (use with --no-taa)
 };
 
 struct RenderSettings {
@@ -156,6 +164,10 @@ struct RenderStats {
     // Alpha-blended draws: culled and sorted on the CPU, this frame.
     u32 transparentDraws = 0; // in the scene
     u32 transparentDrawn = 0; // in the camera frustum
+
+    // GPU skinning, this frame.
+    u32 skinnedDraws = 0;    // skinning dispatches (one per primitive of a skinned instance)
+    u32 skinnedVertices = 0;
 };
 
 struct RendererDesc {

@@ -11,16 +11,23 @@
 // firstInstance = the draw's index. The vertex shader pulls its index from the draw's index
 // buffer itself, so draws of different models (different buffers) fit in one indirect call.
 // (SV_Vulkan* = the raw Vulkan values; SV_VertexID/SV_InstanceID would subtract the bases.)
+uint pullIndex(Draw draw, uint vertexId)
+{
+    return draw.indices[draw.firstIndex + vertexId] + draw.firstVertex;
+}
+
 Vertex pullVertex(Draw draw, uint vertexId)
 {
-    return draw.vertices[draw.indices[draw.firstIndex + vertexId] + draw.firstVertex];
+    return draw.vertices[pullIndex(draw, vertexId)];
 }
 
 [shader("vertex")]
 VSOut vsMain(uint vertexId : SV_VulkanVertexID, uint drawIndex : SV_VulkanInstanceID)
 {
     Draw draw = pc.draws[drawIndex];
-    return mainVertex(draw, pullVertex(draw, vertexId), drawIndex, drawIndex);
+    uint index = pullIndex(draw, vertexId);
+    Vertex v = draw.vertices[index];
+    return mainVertex(draw, v, previousPosition(draw, index, v.position), drawIndex, drawIndex);
 }
 
 struct MainOut {
@@ -72,6 +79,9 @@ MainOut psMain(VSOut input, bool frontFace : SV_IsFrontFace)
     MainOut o;
     o.color = float4(shadePoint(frame, m, p), 1.0);
     o.velocity = motionVector(input);
+    if (frame.debugView == DEBUG_VIEW_MOTION) {
+        o.color.rgb = motionColor(frame, o.velocity);
+    }
     return o;
 }
 

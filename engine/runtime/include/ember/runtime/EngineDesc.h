@@ -54,6 +54,7 @@ struct EngineDesc {
 //   --no-lod             no cluster LOD: draw every mesh at full detail
 //   --lod-error <px>     cluster LOD error threshold, in pixels (default 1)
 //   --no-async-compute   run light culling, shadow culling and SSAO on the graphics queue
+//   --no-taa             no temporal anti-aliasing (and no jitter)
 std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, EngineDesc& desc);
 
 } // namespace ember::runtime

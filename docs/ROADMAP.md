@@ -56,8 +56,9 @@ without them glass, foliage edges and characters can't render correctly.
 - [x] Transparency: a sorted forward pass for glTF blend materials after the resolve (lit with the
       same clustered lights and shadows), plus TAA/motion-vector handling for transparent pixels;
       blended surfaces cast dithered shadows
-- [ ] Skinning: glTF skins and joints in the cooker, GPU skinning (compute, before culling) feeding
-      the visibility buffer and shadows, with last frame's pose for motion vectors
+- [x] Skinning: glTF skins and joints in the cooker, GPU skinning (compute, before culling) feeding
+      the visibility buffer and shadows, with last frame's pose for motion vectors; glTF animation
+      playback (`Animator`) ([design](design/skinning.md))
 
 ## Phase 7: Dynamic global illumination (Lumen core)
 - [ ] Screen-space GI

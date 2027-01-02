@@ -169,7 +169,21 @@ struct Draw {
     uint bin;
     float maxScale;           // largest axis scale of `model` (scales meshlet spheres)
     uint lodMeshletCount;     // every level of the LOD DAG, level 0 first
+    float4* prevPositions;    // skinned: last frame's positions (xyz), indexed like `vertices`
+    uint flags;               // DRAW_FLAG_*
+    uint pad;
 };
+
+// Draw::flags
+// Skinned: `vertices` are this frame's skinned copy (skinning.slang). Meshlet bounds and the LOD
+// DAG describe the bind pose, so such draws skip meshlet culling and draw LOD level 0.
+static const uint DRAW_FLAG_SKINNED = 1;
+
+// Where a vertex (an index into draw.vertices) was last frame, in the draw's object space.
+float3 previousPosition(Draw draw, uint vertex, float3 current)
+{
+    return (draw.flags & DRAW_FLAG_SKINNED) != 0 ? draw.prevPositions[vertex].xyz : current;
+}
 
 static const uint CULL_VIEW_OCCLUSION = 1; // test against the Hi-Z pyramid (camera only)
 static const uint CULL_VIEW_CONE = 2;      // back-face cull meshlets by their normal cone
@@ -288,10 +302,15 @@ uint3 meshletTriangle(Draw draw, Meshlet m, uint triangle)
     return result;
 }
 
-// The vertex behind one of a meshlet's local vertex indices.
+// The vertex behind one of a meshlet's local vertex indices, and its index into draw.vertices.
+uint meshletVertexIndex(Draw draw, Meshlet m, uint localIndex)
+{
+    return draw.meshletVertices[m.vertexOffset + localIndex];
+}
+
 Vertex meshletVertex(Draw draw, Meshlet m, uint localIndex)
 {
-    return draw.vertices[draw.meshletVertices[m.vertexOffset + localIndex]];
+    return draw.vertices[meshletVertexIndex(draw, m, localIndex)];
 }
 
 // Cluster LOD: is a (sphere, error) pair, given in the draw's object space, fine for the camera,

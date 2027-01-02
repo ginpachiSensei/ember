@@ -20,8 +20,9 @@ void msMain(uint lane : SV_GroupIndex, uint3 groupId : SV_GroupID, in payload Pa
     // The debug view colors meshlets: any id unique per meshlet will do.
     uint cluster = payload.drawIndex * 4096 + meshletIndex;
     for (uint i = lane; i < m.vertexCount; i += TASK_GROUP_SIZE) {
-        Vertex v = draw.vertices[draw.meshletVertices[m.vertexOffset + i]];
-        verts[i] = mainVertex(draw, v, payload.drawIndex, cluster);
+        uint index = meshletVertexIndex(draw, m, i);
+        Vertex v = draw.vertices[index];
+        verts[i] = mainVertex(draw, v, previousPosition(draw, index, v.position), payload.drawIndex, cluster);
         verts[i].lodLevel = draw.meshletLods[meshletIndex].level;
     }
     for (uint t = lane; t < m.triangleCount; t += TASK_GROUP_SIZE) {

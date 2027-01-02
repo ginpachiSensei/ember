@@ -131,6 +131,8 @@ void Engine::loop(Application& app)
 
         // 3. The game.
         app.onUpdate(*this, dt);
+        // Automated captures step animations by a fixed 60 Hz, so the same frame count gives the same pose.
+        m_world.updateAnimations(m_desc.capture.enabled() ? 1.0f / 60.0f : dt);
 
         // 4. Scene -> render snapshot.
         m_world.scene().updateTransforms(m_jobs.get());

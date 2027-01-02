@@ -38,6 +38,8 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.render.meshletCulling = false;
         } else if (arg == "--no-async-compute") {
             desc.render.asyncCompute = false;
+        } else if (arg == "--no-taa") {
+            desc.render.taa = false;
         } else {
             rest.push_back(arg);
         }
