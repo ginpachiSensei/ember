@@ -10,6 +10,8 @@
 //   --stress <n>         stress scene: n x n city blocks (~2.4 draws each) instead of the default scene
 //   --import <file>      import a .glb/.gltf at startup and place it in front of the camera (repeatable),
 //                        like dropping it on the window or the Assets panel's "Import model..." button
+//   --orbit <seconds>    circle the camera around the origin, a turn per <seconds>, moving in to a
+//                        third of the start distance and back each turn (streaming / LOD tests)
 
 #include "Sandbox.h"
 
@@ -56,6 +58,8 @@ Options parseOptions(const std::vector<std::string>& args)
             options.sun = parseFloats<2>(args[++i]);
         } else if (arg == "--stress" && hasValue) {
             options.stressGrid = static_cast<u32>(std::stoul(args[++i]));
+        } else if (arg == "--orbit" && hasValue) {
+            options.orbitSeconds = std::stof(args[++i]);
         } else if (arg == "--import" && hasValue) {
             const std::string& file = args[++i];
             options.imports.emplace_back(std::u8string(file.begin(), file.end()));
@@ -363,7 +367,22 @@ bool Sandbox::onInit(runtime::Engine& engine)
 
 void Sandbox::onUpdate(runtime::Engine& engine, f32 dt)
 {
-    fly.update(engine.world().camera(), engine.window(), dt);
+    render::Camera& camera = engine.world().camera();
+    if (options.orbitSeconds > 0.0f) {
+        // Around the origin at the start height, looking at it; the distance swings in and out.
+        static const vec3 start = camera.position;
+        orbitTime += dt;
+        const f32 angle = orbitTime / options.orbitSeconds * glm::two_pi<f32>();
+        const f32 startDistance = glm::length(vec2(start.x, start.z));
+        const f32 distance = startDistance * (2.0f + std::cos(angle)) / 3.0f;
+        const f32 startAngle = std::atan2(start.x, start.z);
+        camera.position = vec3(std::sin(startAngle + angle) * distance, start.y, std::cos(startAngle + angle) * distance);
+        const vec3 toTarget = -camera.position;
+        camera.yaw = std::atan2(-toTarget.x, -toTarget.z);
+        camera.pitch = std::atan2(toTarget.y, glm::length(vec2(toTarget.x, toTarget.z)));
+    } else {
+        fly.update(camera, engine.window(), dt);
+    }
     spinSystem(engine.world().scene(), dt);
     updateImports(engine);
 }

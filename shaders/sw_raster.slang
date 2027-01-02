@@ -163,7 +163,7 @@ void csRaster(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
         uint slot = pc.list[SW_LIST_HEADER + item];
         VisibleCluster cluster = clusterEntries(pc.clusters)[slot];
         Draw draw = pc.draws[cluster.drawIndex];
-        Meshlet m = draw.meshlets[cluster.meshletIndex & CLUSTER_MESHLET_MASK];
+        Meshlet m = loadMeshlet(draw, cluster.meshletIndex & CLUSTER_MESHLET_MASK);
 
         if (lane == 0) {
             sBoundsMin = int2(pc.size);

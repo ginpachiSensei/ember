@@ -1,6 +1,7 @@
 #include "ember/render/Renderer.h"
 #include "ember/render/RenderGraph.h"
 
+#include "ClusterStreaming.h"
 #include "GpuTypes.h"
 #include "ShaderLibrary.h"
 
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -84,6 +86,7 @@ struct GpuPrimitive {
     u32 meshletCount;    // level 0 (full detail)
     u32 lodMeshletCount; // every LOD level
     u32 vertexCount;
+    u32 firstGroup;      // its DAG groups, relative to the model's (streaming)
 };
 
 struct GpuModel {
@@ -106,6 +109,10 @@ struct GpuModel {
     u32 rigNodes = 0;              // a pose starts with this many node matrices
     vec3 boundsMin{0.0f};
     vec3 boundsMax{0.0f};
+    // Streamed (ClusterStreamer): no vertex, index or meshlet data buffers; `meshlets` hold
+    // page-relative offsets, and the geometry comes from the page pool.
+    bool streamed = false;
+    u32 firstGroup = 0; // global id of its first DAG group
     SyncPoint upload;      // the transfer-queue copy of its data
     bool resident = false; // upload finished: safe to draw
 };
@@ -280,6 +287,7 @@ struct Renderer::Impl {
     Pipelines pipelines;
 
     SlotMap<GpuModel, ModelTag> models;
+    std::unique_ptr<ClusterStreamer> streamer; // created with the first streamed model
     f32 builtShadowBiasConstant = 0.0f; // shadow pipelines bake the depth bias in
     f32 builtShadowBiasSlope = 0.0f;
 
@@ -484,6 +492,7 @@ void Renderer::Impl::shutdown()
         writeCapture();
     }
     models.forEach([&](GpuModel& model) { destroyModelResources(device, model); });
+    streamer.reset();
     destroyPipelines(pipelines);
     for (auto* buffers : {&frameBuffers, &lightBuffers, &drawBuffers, &viewBuffers, &statsReadback, &jointBuffers,
                           &skinnedVertexBuffers, &skinnedPrevBuffers}) {
@@ -982,8 +991,11 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
     u32 count = 0;
     u32 transparent = 0;
     u64 skinnedVertices = 0;
+    // Streamed models only draw with task + mesh shaders (see GpuModel::streamed).
+    const bool meshPath = settings.meshShaders && device.features().meshShaders;
+    auto drawable = [&](const GpuModel* model) { return model && model->resident && (!model->streamed || meshPath); };
     for (const RenderInstance& instance : scene.instances) {
-        if (const GpuModel* model = models.get(instance.model); model && model->resident) {
+        if (const GpuModel* model = models.get(instance.model); drawable(model)) {
             for (const asset::Instance& node : model->instances) {
                 const asset::Mesh& mesh = model->meshes[node.mesh];
                 const bool skinned = skinnedNode(*model, instance, node);
@@ -1025,9 +1037,11 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
     u32 i = 0;             // next binned draw
     u32 t = count;         // next blended draw
     u32 skinnedCursor = 0; // next skinned vertex
+    const u64 pool = streamer ? streamer->poolAddress() : 0;
+    const u64 residency = streamer ? streamer->residencyAddress() : 0;
     for (const RenderInstance& instance : scene.instances) {
         const GpuModel* model = models.get(instance.model);
-        if (!model || !model->resident) {
+        if (!drawable(model)) {
             continue;
         }
         // Last frame's transform of the same object (by id) gives the motion vectors.
@@ -1038,12 +1052,14 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                 previous = it->second;
             }
         }
-        const u64 vertices = device.deviceAddress(model->vertices);
-        const u64 indices = device.deviceAddress(model->indices);
+        auto address = [&](BufferHandle b) { return b.isValid() ? device.deviceAddress(b) : 0; };
+        // Streamed: vertices and triangle bytes come from the page pool (loadMeshlet in Common.slang).
+        const u64 vertices = model->streamed ? pool : address(model->vertices);
+        const u64 indices = address(model->indices);
         const u64 materials = device.deviceAddress(model->materials);
         const u64 meshlets = device.deviceAddress(model->meshlets);
-        const u64 meshletVertices = device.deviceAddress(model->meshletVertices);
-        const u64 meshletTriangles = device.deviceAddress(model->meshletTriangles);
+        const u64 meshletVertices = address(model->meshletVertices);
+        const u64 meshletTriangles = model->streamed ? pool : address(model->meshletTriangles);
         const u64 meshletLods = device.deviceAddress(model->meshletLods);
         const u64 skinWeights = model->skinVertices.isValid() ? device.deviceAddress(model->skinVertices) : 0;
 
@@ -1139,8 +1155,15 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                 d.maxScale = maxScale;
                 d.lodMeshletCount = prim.lodMeshletCount;
                 d.prevPositions = 0;
+                d.groupResidency = 0;
                 d.flags = 0;
-                d.pad = 0;
+                d.firstGroup = 0;
+                if (model->streamed) {
+                    d.firstGroup = model->firstGroup + prim.firstGroup;
+                    d.groupResidency = residency + u64(d.firstGroup) * sizeof(u32);
+                    d.flags = gpu::kDrawFlagStreamed;
+                    d.meshletCount = prim.lodMeshletCount; // every level is a candidate, even without LOD
+                }
                 if (skinned) {
                     // Point the draw at this primitive's range of the skinned buffers, offset so that
                     // the absolute vertex indices (index + firstVertex, meshlet vertices) still work.
@@ -1159,8 +1182,8 @@ DrawListInfo Renderer::Impl::buildDrawList(const RenderScene& scene)
                         {drawIndex, prim.indexCount, d.sphere, (flags & gpu::kMaterialDoubleSided) != 0});
                     continue; // not binned: none of the GPU culling sizes count it
                 }
-                info.taskItems += (prim.meshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
-                info.meshlets += prim.meshletCount;
+                info.taskItems += (d.meshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
+                info.meshlets += d.meshletCount;
                 info.lodTaskItems += (d.lodMeshletCount + gpu::kTaskGroupSize - 1) / gpu::kTaskGroupSize;
                 info.lodMeshlets += d.lodMeshletCount;
             }
@@ -1215,6 +1238,15 @@ void Renderer::Impl::writeCapture()
         }
         if (s.softwareRaster) {
             EMBER_LOG_INFO("Software raster: {} meshlets, {} triangles", s.swMeshlets, s.swTriangles);
+        }
+        if (s.streamedModels > 0) {
+            constexpr f64 kMiB = 1024.0 * 1024.0;
+            EMBER_LOG_INFO("Streaming: {} models, {} of {} groups resident ({} loading), pool {:.1f} of {:.1f} MiB "
+                           "(pages {:.1f} MiB), {:.1f} MiB loaded, {} evictions, {} requests",
+                           s.streamedModels, s.residentGroups, s.streamedGroups, s.loadingGroups,
+                           static_cast<f64>(s.streamingPoolUsed) / kMiB, static_cast<f64>(s.streamingPoolBytes) / kMiB,
+                           static_cast<f64>(s.streamingPageBytes) / kMiB, static_cast<f64>(s.streamingLoadedBytes) / kMiB,
+                           s.streamingEvictions, s.streamingRequests);
         }
     }
     capturePending = false;
@@ -1274,15 +1306,6 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
     std::vector<TextureUpload> textureUploads;
 
     GpuModel gpuModel;
-    const u64 vertexBytes = model.vertices.size() * sizeof(asset::Vertex);
-    const u64 indexBytes = model.indices.size() * sizeof(u32);
-    gpuModel.vertices = device.createBuffer(
-        {.size = vertexBytes, .usage = BufferUsage::Storage | BufferUsage::TransferDst, .debugName = "Model vertices"});
-    // Read by shaders (indirect draws pull vertices through them), not bound as an index buffer.
-    gpuModel.indices = device.createBuffer(
-        {.size = indexBytes, .usage = BufferUsage::Storage | BufferUsage::TransferDst, .debugName = "Model indices"});
-    bufferUploads.push_back({gpuModel.vertices, model.vertices.data(), vertexBytes});
-    bufferUploads.push_back({gpuModel.indices, model.indices.data(), indexBytes});
 
     // Meshlets and their LOD DAG: cooked models carry them; models built at runtime get them here.
     const asset::Model* meshletSource = &model;
@@ -1294,6 +1317,37 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
         asset::buildMeshlets(built);
         meshletSource = &built;
     }
+
+    // Cluster streaming: only the task + mesh shader path draws from the page pool. Skinned models
+    // need their vertex buffer (the skinning pass reads it), and blended primitives are drawn by
+    // vertex shaders, so those models keep the full upload. Turning mesh shaders off later hides
+    // streamed models (the indirect path has no vertex buffer for them) until they are reloaded.
+    const bool blendedMaterials = std::any_of(model.materials.begin(), model.materials.end(),
+                                              [](const asset::Material& m) { return m.alphaMode == asset::AlphaMode::Blend; });
+    const bool hasPages = !meshletSource->lodGroups.empty() &&
+                          (!meshletSource->pageData.empty() || !meshletSource->pageFile.empty());
+    gpuModel.streamed = r.settings.clusterStreaming && r.settings.meshShaders && device.features().meshShaders &&
+                        !model.rig.skinned() && !blendedMaterials && hasPages;
+    if (gpuModel.streamed) {
+        if (!r.streamer) {
+            const u64 poolBytes = static_cast<u64>(std::max(r.settings.streamingPoolMb, 0.0625f) * 1048576.0);
+            r.streamer = std::make_unique<ClusterStreamer>(device, poolBytes);
+        }
+        gpuModel.firstGroup = r.streamer->addModel(*meshletSource);
+        gpuModel.streamed = gpuModel.firstGroup != ClusterStreamer::kNotResident;
+    }
+
+    if (!gpuModel.streamed) {
+        const u64 vertexBytes = model.vertices.size() * sizeof(asset::Vertex);
+        const u64 indexBytes = model.indices.size() * sizeof(u32);
+        gpuModel.vertices = device.createBuffer(
+            {.size = vertexBytes, .usage = BufferUsage::Storage | BufferUsage::TransferDst, .debugName = "Model vertices"});
+        // Read by shaders (indirect draws pull vertices through them), not bound as an index buffer.
+        gpuModel.indices = device.createBuffer(
+            {.size = indexBytes, .usage = BufferUsage::Storage | BufferUsage::TransferDst, .debugName = "Model indices"});
+        bufferUploads.push_back({gpuModel.vertices, model.vertices.data(), vertexBytes});
+        bufferUploads.push_back({gpuModel.indices, model.indices.data(), indexBytes});
+    }
     auto uploadArray = [&](const auto& items, const char* name) {
         const u64 bytes = std::max<u64>(items.size() * sizeof(items[0]), 16); // never empty
         const BufferHandle buffer =
@@ -1303,9 +1357,15 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
         }
         return buffer;
     };
-    gpuModel.meshlets = uploadArray(meshletSource->meshlets, "Model meshlets");
-    gpuModel.meshletVertices = uploadArray(meshletSource->meshletVertices, "Model meshlet vertices");
-    gpuModel.meshletTriangles = uploadArray(meshletSource->meshletTriangles, "Model meshlet triangles");
+    const std::vector<asset::Meshlet> pageMeshlets =
+        gpuModel.streamed ? asset::pageMeshlets(*meshletSource) : std::vector<asset::Meshlet>{};
+    if (gpuModel.streamed) {
+        gpuModel.meshlets = uploadArray(pageMeshlets, "Model meshlets (streamed)");
+    } else {
+        gpuModel.meshlets = uploadArray(meshletSource->meshlets, "Model meshlets");
+        gpuModel.meshletVertices = uploadArray(meshletSource->meshletVertices, "Model meshlet vertices");
+        gpuModel.meshletTriangles = uploadArray(meshletSource->meshletTriangles, "Model meshlet triangles");
+    }
     gpuModel.meshletLods = uploadArray(meshletSource->meshletLods, "Model meshlet LODs");
     if (model.rig.skinned() && model.skinVertices.size() == model.vertices.size()) {
         gpuModel.skinVertices = uploadArray(model.skinVertices, "Model skin weights");
@@ -1391,7 +1451,7 @@ ModelHandle Renderer::uploadModel(const asset::Model& model)
 
     for (const asset::Primitive& p : meshletSource->primitives) {
         gpuModel.primitives.push_back({p.firstIndex, p.indexCount, p.firstVertex, p.material, p.boundsMin, p.boundsMax,
-                                       p.firstMeshlet, p.meshletCount, p.lodMeshletCount, p.vertexCount});
+                                       p.firstMeshlet, p.meshletCount, p.lodMeshletCount, p.vertexCount, p.firstGroup});
     }
     gpuModel.meshes = model.meshes;
     gpuModel.instances = model.instances;
@@ -1437,6 +1497,9 @@ void Renderer::destroyModel(ModelHandle handle)
     GpuModel* model = r.models.get(handle);
     if (!model) {
         return;
+    }
+    if (model->streamed && r.streamer) {
+        r.streamer->removeModel(model->firstGroup);
     }
     destroyModelResources(r.device, *model);
     r.models.remove(handle);
@@ -1538,6 +1601,20 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     }
 
     // --- Draws: everything that might be visible. The GPU culls them. ----------------------------
+    if (r.streamer) {
+        r.streamer->beginFrame(); // before the draws: they point into this frame's residency table
+        const ClusterStreamer::Stats s = r.streamer->stats();
+        r.stats.streamedModels = s.models;
+        r.stats.streamedGroups = s.groups;
+        r.stats.residentGroups = s.residentGroups;
+        r.stats.loadingGroups = s.loading;
+        r.stats.streamingPoolBytes = s.poolBytes;
+        r.stats.streamingPoolUsed = s.poolUsed;
+        r.stats.streamingPageBytes = s.pageBytes;
+        r.stats.streamingRequests = s.requests;
+        r.stats.streamingLoadedBytes = s.loadedBytes;
+        r.stats.streamingEvictions = s.evictions;
+    }
     const DrawListInfo drawInfo = r.buildDrawList(scene);
     const u32 drawCount = drawInfo.count;
     const bool meshShaders = settings.meshShaders && device.features().meshShaders;
@@ -1811,6 +1888,30 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     // the same depth, plus a triangle id per pixel. Nothing else rasterizes the camera view.
     const RGBuffer visibility = graph.importBuffer("Draw visibility", r.visibilityBuffer(drawCount));
     const RGBuffer cullStats = graph.createBuffer("Cull stats", sizeof(gpu::CullStats));
+    // Cluster streaming: the camera passes' task shaders list the groups their cut draws or wants
+    // (ClusterStreaming.h). Emptied here, read back at the end of the frame.
+    const bool streamRequests = meshShaders && r.streamer != nullptr;
+    const RGBuffer streamList =
+        streamRequests ? graph.importBuffer("Cluster stream requests", r.streamer->requestBuffer()) : RGBuffer{};
+    const RGBuffer streamFrames =
+        streamRequests ? graph.importBuffer("Cluster stream request frames", r.streamer->frameWordBuffer()) : RGBuffer{};
+    if (streamRequests) {
+        const u64 frameWordBytes = u64(r.streamer->requestCapacity()) * sizeof(u32);
+        const bool clearFrameWords = r.streamer->clearFrameWords(); // new buffer: no frame matches 0
+        graph.addPass("Cluster stream requests reset", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.write(streamList, ResourceState::TransferDst);
+                          if (clearFrameWords) {
+                              b.write(streamFrames, ResourceState::TransferDst);
+                          }
+                      },
+                      [streamList, streamFrames, clearFrameWords, frameWordBytes](RGContext& ctx) {
+                          ctx.cmd.fillBuffer(ctx.buffer(streamList), 0, gpu::kStreamRequestHeader, 0);
+                          if (clearFrameWords) {
+                              ctx.cmd.fillBuffer(ctx.buffer(streamFrames), 0, frameWordBytes, 0);
+                          }
+                      });
+    }
     auto createLists = [&](const char* argsName, const char* itemsName, u32 count) {
         return DrawLists{graph.createBuffer(argsName, 16ull * count),
                          graph.createBuffer(itemsName, itemSize * listCapacity * count), count};
@@ -1945,14 +2046,19 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                               b.write(swList); // and to this
                               b.write(swArgs);
                           }
+                          if (streamRequests) {
+                              b.write(streamList); // and to these
+                              b.write(streamFrames);
+                          }
                           b.depthAttachment(depth, load, 0.0f);
                       },
-                      [rp, lists, meshShaders, visibilityBuffer, softwareRaster, listCapacity, drawBase, flags, cullStats,
-                       clusterList, swList, swArgs](RGContext& ctx) {
+                      [rp, lists, meshShaders, visibilityBuffer, softwareRaster, streamRequests, listCapacity, drawBase,
+                       flags, cullStats, clusterList, swList, swArgs](RGContext& ctx) {
                           gpu::DrawPush push = drawBase;
                           push.flags = flags | (meshShaders ? gpu::kDrawStats : 0u) |
                                        (visibilityBuffer ? gpu::kDrawVisibility : 0u) |
-                                       (softwareRaster ? gpu::kDrawSwRaster : 0u);
+                                       (softwareRaster ? gpu::kDrawSwRaster : 0u) |
+                                       (streamRequests ? gpu::kDrawStreamRequests : 0u);
                           push.stats = meshShaders ? ctx.address(cullStats) : 0;
                           push.clusters = visibilityBuffer ? ctx.address(clusterList) : 0;
                           push.swList = softwareRaster ? ctx.address(swList) : 0;
@@ -2498,6 +2604,20 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       ctx.cmd.copyBuffer(ctx.buffer(cullStats), 0, ctx.buffer(statsReadback), 0, sizeof(gpu::CullStats));
                   });
     r.statsWritten[slot] = true;
+    if (streamRequests) {
+        const RGBuffer streamReadback =
+            graph.importBuffer("Cluster stream requests (readback)", r.streamer->readbackBuffer());
+        const u64 listBytes = gpu::kStreamRequestHeader + u64(r.streamer->requestCapacity()) * sizeof(u32);
+        graph.addPass("Cluster stream requests readback", RGQueue::Graphics,
+                      [&](RGBuilder& b) {
+                          b.read(streamList, ResourceState::TransferSrc);
+                          b.write(streamReadback, ResourceState::TransferDst);
+                      },
+                      [streamList, streamReadback, listBytes](RGContext& ctx) {
+                          ctx.cmd.copyBuffer(ctx.buffer(streamList), 0, ctx.buffer(streamReadback), 0, listBytes);
+                      });
+        r.streamer->requestsRecorded();
+    }
 
     graph.compile();
 
@@ -2555,6 +2675,12 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     frame.clusterBias = -static_cast<f32>(kClusterGrid.z) * std::log(nearPlane) / logDepthRange;
     frame.clusterGrid = kClusterGrid;
     frame.clusterFar = kClusterFar;
+    if (streamRequests) {
+        frame.streamRequests = device.deviceAddress(r.streamer->requestBuffer());
+        frame.streamFrames = device.deviceAddress(r.streamer->frameWordBuffer());
+        frame.streamCapacity = r.streamer->requestCapacity();
+        frame.streamFrame = r.streamer->streamFrame();
+    }
     std::memcpy(device.mappedData(frameBuffer), &frame, sizeof(frame));
 
     graph.execute(cmd);

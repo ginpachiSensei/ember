@@ -108,6 +108,13 @@ struct FrameData {
     float clusterBias;
     uint3 clusterGrid;
     float clusterFar;
+
+    uint* streamRequests; // cluster streaming: this frame's request list (STREAM_REQUEST_HEADER, then ids)
+    uint* streamFrames;   // per global DAG group: the last streamFrame it was requested in
+    uint streamCapacity;  // entries the request list holds
+    uint streamFrame;     // never 0, so cleared words never match
+    uint pad1;
+    uint pad2;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -136,8 +143,12 @@ struct MeshletLod {
     float error;       // object space; 0 at level 0
     float parentError; // FLT_MAX at the roots
     uint level;        // 0 = full detail
+    uint group;        // the DAG group it is a member of (streaming; primitive-relative)
+    uint selfGroup;    // the group it was simplified from; NO_LOD_GROUP at level 0
     uint pad;
 };
+
+static const uint NO_LOD_GROUP = 0xffffffffu;
 
 // Which pipeline draws a draw (they differ in culling and alpha testing).
 static const uint BIN_OPAQUE = 0;       // back faces culled
@@ -170,14 +181,22 @@ struct Draw {
     float maxScale;           // largest axis scale of `model` (scales meshlet spheres)
     uint lodMeshletCount;     // every level of the LOD DAG, level 0 first
     float4* prevPositions;    // skinned: last frame's positions (xyz), indexed like `vertices`
+    uint* groupResidency;     // streamed: per DAG group of the primitive, its page's pool offset
+                              // (in Vertex units), or NOT_RESIDENT
     uint flags;               // DRAW_FLAG_*
-    uint pad;
+    uint firstGroup;          // streamed: the global id of the primitive's first group
 };
 
 // Draw::flags
 // Skinned: `vertices` are this frame's skinned copy (skinning.slang). Meshlet bounds and the LOD
 // DAG describe the bind pose, so such draws skip meshlet culling and draw LOD level 0.
 static const uint DRAW_FLAG_SKINNED = 1;
+// Streamed (docs/design/cluster-streaming.md): `vertices` and `meshletTriangles` point at the cluster
+// page pool, and `meshlets` hold offsets into their group's page: loadMeshlet adds where the page is.
+// Only resident groups are drawn. meshletCount == lodMeshletCount: every level is a candidate.
+static const uint DRAW_FLAG_STREAMED = 2;
+static const uint NOT_RESIDENT = 0xffffffffu;
+static const uint PAGE_ALIGNMENT = 32; // bytes per pool unit (one Vertex)
 
 // Where a vertex (an index into draw.vertices) was last frame, in the draw's object space.
 float3 previousPosition(Draw draw, uint vertex, float3 current)
@@ -238,6 +257,7 @@ static const uint DRAW_MESHLET_CULLING = 4; // task shader: cull meshlets at all
 static const uint DRAW_VISIBILITY = 8;     // task shader: append the meshlets it keeps to the visible cluster list
 static const uint DRAW_LOD = 16;           // task shader: consider every LOD level, keep the meshlets in the camera's cut
 static const uint DRAW_SW_RASTER = 32;     // task shader: small-triangle meshlets go to the software raster list
+static const uint DRAW_STREAM_REQUESTS = 64; // task shader: report the streamed groups the cut uses or wants
 
 // The software raster list: SW_LIST_HEADER uints (count, 3 unused), then for each meshlet its slot
 // in the visible cluster list. sw_raster.slang rasterizes and empties it after each visibility pass.
@@ -315,9 +335,26 @@ uint3 meshletTriangle(Draw draw, Meshlet m, uint triangle)
     return result;
 }
 
+// A meshlet's header, with its data's place filled in for streamed draws (whose group must be
+// resident: only those are drawn).
+Meshlet loadMeshlet(Draw draw, uint index)
+{
+    Meshlet m = draw.meshlets[index];
+    if ((draw.flags & DRAW_FLAG_STREAMED) != 0) {
+        uint page = draw.groupResidency[draw.meshletLods[index].group];
+        m.vertexOffset += page;
+        m.triangleOffset += page * PAGE_ALIGNMENT;
+    }
+    return m;
+}
+
 // The vertex behind one of a meshlet's local vertex indices, and its index into draw.vertices.
+// A page holds its meshlets' vertices in order, so streamed ones need no index list.
 uint meshletVertexIndex(Draw draw, Meshlet m, uint localIndex)
 {
+    if ((draw.flags & DRAW_FLAG_STREAMED) != 0) {
+        return m.vertexOffset + localIndex;
+    }
     return draw.meshletVertices[m.vertexOffset + localIndex];
 }
 
@@ -344,7 +381,7 @@ bool lodAcceptable(CullView camera, Draw draw, float3 center, float radius, floa
 // numbers, in different threads, and must agree bit for bit, or both get drawn (overlap) or
 // neither (a hole). So both tests run through one loop body: the same instructions, whatever the
 // compiler fuses or reorders (`precise` alone doesn't reach every operation).
-bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
+bool2 lodAcceptablePair(CullView camera, Draw draw, MeshletLod lod)
 {
     bool acceptable[2];
     [loop]
@@ -353,7 +390,54 @@ bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
         float error = k == 0 ? lod.error : lod.parentError;
         acceptable[k] = lodAcceptable(camera, draw, sphere.xyz, sphere.w, error);
     }
-    return acceptable[0] && !acceptable[1];
+    return bool2(acceptable[0], acceptable[1]);
+}
+
+bool lodInCut(CullView camera, Draw draw, MeshletLod lod)
+{
+    bool2 acceptable = lodAcceptablePair(camera, draw, lod);
+    return acceptable.x && !acceptable.y;
+}
+
+// The cut of a streamed draw, where only some groups are resident: a meshlet is drawn when its own
+// group is resident, its parent's error is too big, and either its own error is small enough or the
+// finer group that would replace it is missing. The loader keeps the resident set closed (a group
+// only with the groups of the meshlets made from it), so this never leaves holes or overlaps
+// (tested on the CPU in ClusterLodTests.cpp). Without LOD (useLod false), only full detail is
+// acceptable: the finest resident level is drawn. `wantsFiner`: drawn only because the finer group
+// is missing (the loader should bring it in).
+bool streamedInCut(CullView camera, Draw draw, MeshletLod lod, bool useLod, out bool wantsFiner)
+{
+    wantsFiner = false;
+    bool2 acceptable = useLod ? lodAcceptablePair(camera, draw, lod) : bool2(lod.error <= 0.0, lod.parentError <= 0.0);
+    if (draw.groupResidency[lod.group] == NOT_RESIDENT || acceptable.y) {
+        return false;
+    }
+    if (lod.selfGroup == NO_LOD_GROUP || acceptable.x) {
+        return true;
+    }
+    wantsFiner = draw.groupResidency[lod.selfGroup] == NOT_RESIDENT;
+    return wantsFiner;
+}
+
+// Cluster streaming requests (ClusterStreaming.h): a list of global group ids, each at most once a
+// frame. A group in the list is either drawn (resident: it was used) or wanted (not resident).
+static const uint STREAM_REQUEST_HEADER = 4; // uints before the ids: count, 3 unused
+
+void streamRequest(FrameData* frame, uint group)
+{
+    if (frame.streamFrames[group] == frame.streamFrame) {
+        return; // the common case, without an atomic
+    }
+    uint previous;
+    InterlockedExchange(frame.streamFrames[group], frame.streamFrame, previous);
+    if (previous != frame.streamFrame) {
+        uint slot;
+        InterlockedAdd(frame.streamRequests[0], 1, slot);
+        if (slot < frame.streamCapacity) {
+            frame.streamRequests[STREAM_REQUEST_HEADER + slot] = group;
+        }
+    }
 }
 
 // Bounding sphere vs. the view's planes.

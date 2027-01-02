@@ -28,7 +28,7 @@ void msVisibility(uint lane : SV_GroupIndex, uint3 groupId : SV_GroupID, in payl
                   out primitives VisPrimitive prims[MAX_TRIANGLES])
 {
     Draw draw = pc.draws[payload.drawIndex];
-    Meshlet m = draw.meshlets[payload.meshlets[groupId.x]];
+    Meshlet m = loadMeshlet(draw, payload.meshlets[groupId.x]);
     uint slot = payload.clusterBase + groupId.x;
     SetMeshOutputCounts(m.vertexCount, m.triangleCount);
 

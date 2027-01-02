@@ -198,6 +198,18 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     ids and `SV_Depth` into the visibility and depth buffers (nearest wins) and clears the pixels.
   - Id views match hardware-only captures. On `--stress 64 --no-lod` the geometry passes go from
     0.35 to 0.25 ms. With LOD on the test meshes, few meshlets qualify, and it costs ~0.035 ms.
+- **Cluster page streaming** (Phase 6; [design](design/cluster-streaming.md)). A streamed model
+  keeps only some of its LOD DAG groups in GPU memory: the roots always, finer groups while the
+  camera wants them. Each group is a self-contained page in a fixed pool (`--streaming-pool-mb`,
+  default 64).
+  - The cooker lays out the pages (cooked format v5). The renderer's `ClusterStreamer` owns the
+    pool and a per-frame residency table that streamed draws point into.
+  - The task shader's cut skips groups that aren't resident and falls back to coarser levels.
+    The resident set is kept closed under dependencies, so the cut stays watertight (unit-tested).
+  - The camera passes list the groups they draw or lack. The CPU reads the list back, loads the
+    missing pages on a worker thread through the transfer queue, and evicts the least recently
+    used groups when the pool is full.
+  - Skinned and blended models, and the vertex-shader path, keep the full upload.
   - `--no-sw-raster`, `--sw-raster-px <px>`; debug view 14 shows which rasterizer drew each pixel.
     Needs 64-bit buffer atomics.
 - **Transparency** (glTF `BLEND` materials). Blended draws go after the binned ones in the Draw

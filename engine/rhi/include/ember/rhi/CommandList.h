@@ -64,6 +64,8 @@ public:
     void globalBarrier();
 
     void copyBuffer(BufferHandle src, u64 srcOffset, BufferHandle dst, u64 dstOffset, u64 size);
+    // Sets `size` bytes (a multiple of 4) from `offset` (also) to `value`, repeated. TransferDst.
+    void fillBuffer(BufferHandle buffer, u64 offset, u64 size, u32 value);
     void copyBufferToTexture(BufferHandle src, u64 srcOffset, TextureHandle dst, u32 mip = 0, u32 layer = 0);
     // Copies mip 0 / layer 0, tightly packed. The texture must be in TransferSrc.
     void copyTextureToBuffer(TextureHandle src, BufferHandle dst, u64 dstOffset = 0);

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -329,4 +330,209 @@ TEST_CASE("The DAG survives a cooked model round trip")
     }
     CHECK(loaded->primitives[0].lodMeshletCount == model.primitives[0].lodMeshletCount);
     CHECK(loaded->primitives[0].lodLevels == model.primitives[0].lodLevels);
+}
+
+// --- Streaming: groups, pages and cuts with missing groups (docs/design/cluster-streaming.md) --------
+
+namespace {
+
+// The GPU's cut with residency: m is drawn when its group is resident, its parent's error is too big,
+// and either its own is small enough or the finer group that would replace it is missing.
+bool inStreamedCut(const MeshletLod& lod, const std::vector<bool>& resident, vec3 eye, f32 scale)
+{
+    if (!resident[lod.group] || acceptable(lod.parentCenter, lod.parentRadius, lod.parentError, eye, scale)) {
+        return false;
+    }
+    return lod.selfGroup == kNoLodGroup || acceptable(lod.center, lod.radius, lod.error, eye, scale) ||
+           !resident[lod.selfGroup];
+}
+
+std::vector<Triangle> streamedCutTriangles(const Model& model, const Primitive& prim, const std::vector<bool>& resident,
+                                           vec3 eye, f32 scale)
+{
+    std::vector<Triangle> triangles;
+    for (u32 i = prim.firstMeshlet; i < prim.firstMeshlet + prim.lodMeshletCount; ++i) {
+        if (!inStreamedCut(model.meshletLods[i], resident, eye, scale)) {
+            continue;
+        }
+        const Meshlet& m = model.meshlets[i];
+        for (u32 t = 0; t < m.triangleCount; ++t) {
+            Triangle tri;
+            for (u32 k = 0; k < 3; ++k) {
+                tri[k] = model.vertices[model.meshletVertices[m.vertexOffset + model.meshletTriangles[m.triangleOffset + t * 3 + k]]].position;
+            }
+            triangles.push_back(tri);
+        }
+    }
+    return triangles;
+}
+
+// A random resident set closed under dependencies: the root group, then groups whose dependencies
+// are all resident, picked at random, until `fraction` of the groups are in.
+std::vector<bool> randomResidentSet(const Model& model, const Primitive& prim, f32 fraction, u32 seed)
+{
+    std::vector<bool> resident(prim.groupCount, false);
+    resident[prim.groupCount - 1] = true; // the root group
+    u32 state = seed * 2654435761u + 1;
+    auto next = [&] {
+        state = state * 1664525u + 1013904223u;
+        return state >> 8;
+    };
+    const u32 target = static_cast<u32>(fraction * static_cast<f32>(prim.groupCount));
+    for (u32 count = 1; count < target;) {
+        std::vector<u32> ready;
+        for (u32 g = 0; g < prim.groupCount; ++g) {
+            const LodGroup& group = model.lodGroups[prim.firstGroup + g];
+            bool ok = !resident[g];
+            for (u32 d = 0; d < group.dependencyCount && ok; ++d) {
+                ok = resident[model.groupDependencies[group.firstDependency + d]];
+            }
+            if (ok) {
+                ready.push_back(g);
+            }
+        }
+        if (ready.empty()) {
+            break;
+        }
+        resident[ready[next() % ready.size()]] = true;
+        ++count;
+    }
+    return resident;
+}
+
+} // namespace
+
+TEST_CASE("DAG groups partition the meshlets, and dependencies point to coarser groups")
+{
+    const Model model = makeSphere(128, 96);
+    const Primitive& prim = model.primitives[0];
+    REQUIRE(prim.groupCount >= 2);
+    REQUIRE(prim.firstGroup + prim.groupCount == model.lodGroups.size());
+    CHECK(model.lodGroups.back().root == 1);
+
+    std::vector<u32> memberships(model.meshlets.size(), 0);
+    for (u32 g = 0; g < prim.groupCount; ++g) {
+        const LodGroup& group = model.lodGroups[prim.firstGroup + g];
+        CHECK(group.root == (g + 1 == prim.groupCount ? 1u : 0u));
+        CHECK(group.memberCount > 0);
+        for (u32 i = 0; i < group.memberCount; ++i) {
+            const u32 m = model.groupMembers[group.firstMember + i];
+            ++memberships[m];
+            const MeshletLod& lod = model.meshletLods[m];
+            CHECK(lod.group == g);
+            // Members share their parent pair (the group's), and only the root group's have none.
+            CHECK((lod.parentError == kLodRootError) == (group.root == 1));
+            const MeshletLod& first = model.meshletLods[model.groupMembers[group.firstMember]];
+            CHECK(lod.parentError == first.parentError);
+            CHECK(lod.parentRadius == first.parentRadius);
+        }
+    }
+    for (u32 count : memberships) {
+        CHECK(count == 1);
+    }
+    // Every meshlet made from a group lives in one of that group's dependencies, which are coarser.
+    for (const MeshletLod& lod : model.meshletLods) {
+        CHECK((lod.selfGroup == kNoLodGroup) == (lod.level == 0));
+        if (lod.selfGroup == kNoLodGroup) {
+            continue;
+        }
+        REQUIRE(lod.selfGroup < prim.groupCount);
+        const LodGroup& self = model.lodGroups[prim.firstGroup + lod.selfGroup];
+        const u32* deps = model.groupDependencies.data() + self.firstDependency;
+        CHECK(std::find(deps, deps + self.dependencyCount, lod.group) != deps + self.dependencyCount);
+        // The group a meshlet was made from is finer than the one it is a member of.
+        const MeshletLod& selfMember = model.meshletLods[model.groupMembers[self.firstMember]];
+        CHECK(selfMember.parentError <= lod.parentError);
+    }
+}
+
+TEST_CASE("Group pages hold their members' geometry")
+{
+    const Model model = makeSphere(64, 48);
+    const std::vector<Meshlet> local = pageMeshlets(model);
+    REQUIRE(local.size() == model.meshlets.size());
+    for (const LodGroup& group : model.lodGroups) {
+        CHECK(group.pageOffset % kPageAlignment == 0);
+        CHECK(group.pageSize % kPageAlignment == 0);
+        REQUIRE(group.pageOffset + group.pageSize <= model.pageData.size());
+        const u8* page = model.pageData.data() + group.pageOffset;
+        for (u32 i = 0; i < group.memberCount; ++i) {
+            const u32 index = model.groupMembers[group.firstMember + i];
+            const Meshlet& m = model.meshlets[index];
+            const Meshlet& p = local[index];
+            CHECK(p.vertexCount == m.vertexCount);
+            CHECK(p.triangleCount == m.triangleCount);
+            REQUIRE((p.vertexOffset + p.vertexCount) * sizeof(Vertex) <= group.pageSize);
+            REQUIRE(p.triangleOffset + p.triangleCount * 3 <= group.pageSize);
+            for (u32 v = 0; v < m.vertexCount; ++v) {
+                Vertex fromPage;
+                std::memcpy(&fromPage, page + (p.vertexOffset + v) * sizeof(Vertex), sizeof(Vertex));
+                const Vertex& original = model.vertices[model.meshletVertices[m.vertexOffset + v]];
+                CHECK(std::memcmp(&fromPage, &original, sizeof(Vertex)) == 0);
+            }
+            CHECK(std::memcmp(page + p.triangleOffset, model.meshletTriangles.data() + m.triangleOffset, m.triangleCount * 3) == 0);
+        }
+    }
+}
+
+TEST_CASE("Cuts stay watertight with only some groups resident")
+{
+    const Model model = makeSphere(128, 96);
+    const Primitive& prim = model.primitives[0];
+    const f32 fullArea = area(levelTriangles(model, prim, 0));
+    const vec3 eyes[] = {vec3(0, 0, 1.3f), vec3(2, 1, 0), vec3(10, 10, 10)};
+    const f32 scales[] = {1e30f, 3e4f, 3e3f, 300.0f};
+
+    // Everything resident: the plain cut.
+    const std::vector<bool> all(prim.groupCount, true);
+    for (const vec3& eye : eyes) {
+        for (f32 scale : scales) {
+            CHECK(streamedCutTriangles(model, prim, all, eye, scale).size() == cutTriangles(model, prim, eye, scale).size());
+        }
+    }
+    // Only the roots: the coarsest surface, whatever the camera wants.
+    std::vector<bool> roots(prim.groupCount, false);
+    roots.back() = true;
+    const usize rootTriangles = streamedCutTriangles(model, prim, roots, eyes[0], 1e30f).size();
+    CHECK(rootTriangles > 0);
+    CHECK(rootTriangles * 20 < prim.indexCount / 3);
+
+    u32 partial = 0;
+    for (u32 seed = 1; seed <= 12; ++seed) {
+        const f32 fraction = 0.1f + 0.07f * static_cast<f32>(seed);
+        const std::vector<bool> resident = randomResidentSet(model, prim, fraction, seed);
+        for (const vec3& eye : eyes) {
+            for (f32 scale : scales) {
+                const std::vector<Triangle> cut = streamedCutTriangles(model, prim, resident, eye, scale);
+                CAPTURE(seed);
+                CAPTURE(scale);
+                CHECK(badEdges(cut).empty());
+                CHECK(area(cut) > fullArea * 0.9f);
+                CHECK(area(cut) <= fullArea * 1.0001f);
+                partial += cut.size() != cutTriangles(model, prim, eye, scale).size() ? 1 : 0;
+            }
+        }
+    }
+    CHECK(partial >= 10); // missing groups did change the cuts
+}
+
+TEST_CASE("Groups and pages survive a cooked model round trip; pages are read from the file")
+{
+    const Model model = makeSphere(64, 48);
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "ember_pages_test.emodel";
+    REQUIRE(writeCookedModel(path, model));
+    const std::optional<Model> loaded = readCookedModel(path);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->pageData.empty()); // left in the file
+    REQUIRE(loaded->lodGroups.size() == model.lodGroups.size());
+    CHECK(loaded->groupMembers.size() == model.groupMembers.size());
+    CHECK(loaded->groupDependencies.size() == model.groupDependencies.size());
+    CHECK(loaded->primitives[0].groupCount == model.primitives[0].groupCount);
+    for (usize g = 0; g < model.lodGroups.size(); ++g) {
+        const LodGroup& group = loaded->lodGroups[g];
+        std::vector<u8> bytes(group.pageSize);
+        REQUIRE(readCookedPages(loaded->pageFile, loaded->pageFileOffset + group.pageOffset, group.pageSize, bytes.data()));
+        CHECK(std::memcmp(bytes.data(), model.pageData.data() + group.pageOffset, group.pageSize) == 0);
+    }
+    std::filesystem::remove(path);
 }

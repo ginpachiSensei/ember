@@ -69,6 +69,9 @@ pass's median GPU time at exit. To isolate the culling stages, use `--no-frustum
 `--no-meshlet-culling` and `--no-mesh-shaders`; `--no-visibility-buffer` switches to forward shading
 (depth prepass + main pass) to compare it with the visibility buffer + material resolve.
 `--no-sw-raster` and `--sw-raster-px <px>` control the software rasterizer for tiny triangles
-(try `--no-lod`, which makes most triangles sub-pixel). For stable numbers, add `--no-vsync` (an idle GPU
+(try `--no-lod`, which makes most triangles sub-pixel). `--no-streaming` uploads every model whole
+instead of streaming cluster pages, and `--streaming-pool-mb <n>` sizes the page pool (fractions
+allowed). The sandbox's `--orbit <seconds>` circles the camera around the scene, for streaming and
+LOD tests. For stable numbers, add `--no-vsync` (an idle GPU
 clocks down) and `--no-async-compute` (overlapping passes inflate each other's times). Example:
 `ember_sandbox --stress 64 --no-vsync --no-async-compute --gpu-times --capture out.png --frames 1500`.

@@ -12,11 +12,11 @@ void msDepth(uint lane : SV_GroupIndex, uint3 groupId : SV_GroupID, in payload P
              out vertices DepthOut verts[MAX_VERTICES], out indices uint3 tris[MAX_TRIANGLES])
 {
     Draw draw = pc.draws[payload.drawIndex];
-    Meshlet m = draw.meshlets[payload.meshlets[groupId.x]];
+    Meshlet m = loadMeshlet(draw, payload.meshlets[groupId.x]);
     SetMeshOutputCounts(m.vertexCount, m.triangleCount);
 
     for (uint i = lane; i < m.vertexCount; i += TASK_GROUP_SIZE) {
-        Vertex v = draw.vertices[draw.meshletVertices[m.vertexOffset + i]];
+        Vertex v = meshletVertex(draw, m, i);
         verts[i] = depthVertex(draw, v, payload.drawIndex);
     }
     for (uint t = lane; t < m.triangleCount; t += TASK_GROUP_SIZE) {

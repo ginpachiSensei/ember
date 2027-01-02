@@ -54,6 +54,8 @@ struct EngineDesc {
 //   --no-meshlet-culling no per-meshlet culling (task shader)
 //   --no-lod             no cluster LOD: draw every mesh at full detail
 //   --lod-error <px>     cluster LOD error threshold, in pixels (default 1)
+//   --no-streaming       upload every model whole (no cluster page streaming)
+//   --streaming-pool-mb <n>  cluster page pool size in MiB, fractions allowed (default 64)
 //   --no-sw-raster       no software rasterizer: the hardware draws every triangle
 //   --sw-raster-px <px>  software raster threshold: estimated triangle edge, in pixels (default 1)
 //   --no-async-compute   run light culling, shadow culling and SSAO on the graphics queue

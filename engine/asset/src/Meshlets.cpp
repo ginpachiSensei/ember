@@ -113,9 +113,11 @@ LocalMesh makeLocal(const Source& source, const std::vector<u32>& indices, std::
 }
 
 // Builds the DAG for one primitive. `clusters` holds level 0 on entry; coarser levels are appended.
-// Returns the number of levels.
-u32 buildLods(const Source& source, std::vector<Cluster>& clusters, f32 primitiveRadius)
+// Returns the number of levels. `groups` gets each group's members (indices into `clusters`), the
+// root group last; every cluster's lod.group / lod.selfGroup index into it.
+u32 buildLods(const Source& source, std::vector<Cluster>& clusters, f32 primitiveRadius, std::vector<std::vector<u32>>& groups)
 {
+    groups.clear();
     // Vertices that share a position share a remap id: UV seams and hard edges split vertices, but
     // for grouping and for locking group borders only positions matter.
     std::vector<u32> positionRemap(source.vertexCount);
@@ -148,15 +150,15 @@ u32 buildLods(const Source& source, std::vector<Cluster>& clusters, f32 primitiv
                                                            clusterIndexCounts.data(), pending.size(),
                                                            &source.vertices[0].position.x, source.vertexCount,
                                                            sizeof(Vertex), kGroupSize);
-        std::vector<std::vector<u32>> groups(groupCount);
+        std::vector<std::vector<u32>> candidates(groupCount);
         for (usize i = 0; i < pending.size(); ++i) {
-            groups[partition[i]].push_back(pending[i]);
+            candidates[partition[i]].push_back(pending[i]);
         }
 
         // 2. Group borders: positions used by more than one group. They must not move, so that
         //    whatever level each side of a border is drawn at, the two still meet edge to edge.
         for (usize g = 0; g < groupCount; ++g) {
-            for (u32 c : groups[g]) {
+            for (u32 c : candidates[g]) {
                 for (u32 v : clusters[c].vertices) {
                     u32& owner = groupOf[positionRemap[v]];
                     owner = owner == kNoGroup || owner == g ? static_cast<u32>(g) : kManyGroups;
@@ -168,7 +170,7 @@ u32 buildLods(const Source& source, std::vector<Cluster>& clusters, f32 primitiv
         std::vector<u32> next;
         bool progress = false;
         for (usize g = 0; g < groupCount; ++g) {
-            const std::vector<u32>& group = groups[g];
+            const std::vector<u32>& group = candidates[g];
             std::vector<u32> indices;
             f32 childError = 0.0f;
             std::vector<vec4> childSpheres;
@@ -209,11 +211,15 @@ u32 buildLods(const Source& source, std::vector<Cluster>& clusters, f32 primitiv
                     lod.error = std::max(error, childError);
                     lod.parentError = kLodRootError; // until this level's clusters are grouped in turn
                     lod.level = levels;
+                    lod.group = kNoLodGroup;
+                    lod.selfGroup = static_cast<u32>(groups.size());
                     for (u32 c : group) {
                         clusters[c].lod.parentCenter = lod.center;
                         clusters[c].lod.parentRadius = lod.radius;
                         clusters[c].lod.parentError = lod.error;
+                        clusters[c].lod.group = lod.selfGroup;
                     }
+                    groups.push_back(group);
                     const usize first = clusters.size();
                     if (!local.indices.empty()) {
                         appendMeshlets(clusters, local.indices, local.vertices, local.toSource, lod);
@@ -238,8 +244,42 @@ u32 buildLods(const Source& source, std::vector<Cluster>& clusters, f32 primitiv
         pending = std::move(next);
         ++levels;
     }
-    // Whatever is left is a root: parentError stays kLodRootError, so nothing replaces it.
+    // Whatever is left is a root: parentError stays kLodRootError, so nothing replaces it. The
+    // roots form the root group, which is always resident.
+    std::vector<u32> roots;
+    for (u32 c = 0; c < clusters.size(); ++c) {
+        if (clusters[c].lod.group == kNoLodGroup) {
+            clusters[c].lod.group = static_cast<u32>(groups.size());
+            roots.push_back(c);
+        }
+    }
+    groups.push_back(std::move(roots));
     return levels;
+}
+
+// Lays out the pages (see LodGroup) and fills Model::pageData. Every group's members must be
+// final (buildMeshlets has optimized and placed them).
+void buildPages(Model& model)
+{
+    model.pageData.clear();
+    for (LodGroup& group : model.lodGroups) {
+        group.pageOffset = model.pageData.size();
+        for (u32 i = 0; i < group.memberCount; ++i) {
+            const Meshlet& m = model.meshlets[model.groupMembers[group.firstMember + i]];
+            for (u32 v = 0; v < m.vertexCount; ++v) {
+                const Vertex& vertex = model.vertices[model.meshletVertices[m.vertexOffset + v]];
+                const u8* bytes = reinterpret_cast<const u8*>(&vertex);
+                model.pageData.insert(model.pageData.end(), bytes, bytes + sizeof(Vertex));
+            }
+        }
+        for (u32 i = 0; i < group.memberCount; ++i) {
+            const Meshlet& m = model.meshlets[model.groupMembers[group.firstMember + i]];
+            const u8* triangles = model.meshletTriangles.data() + m.triangleOffset;
+            model.pageData.insert(model.pageData.end(), triangles, triangles + m.triangleCount * 3);
+        }
+        model.pageData.resize((model.pageData.size() + kPageAlignment - 1) / kPageAlignment * kPageAlignment, 0);
+        group.pageSize = static_cast<u32>(model.pageData.size() - group.pageOffset);
+    }
 }
 
 } // namespace
@@ -256,8 +296,13 @@ void buildMeshlets(Model& model)
     model.meshletVertices.clear();
     model.meshletTriangles.clear();
     model.meshletLods.clear();
+    model.lodGroups.clear();
+    model.groupMembers.clear();
+    model.groupDependencies.clear();
 
     for (Primitive& prim : model.primitives) {
+        prim.firstGroup = static_cast<u32>(model.lodGroups.size());
+        prim.groupCount = 0;
         prim.firstMeshlet = static_cast<u32>(model.meshlets.size());
         prim.meshletCount = 0;
         prim.lodMeshletCount = 0;
@@ -288,11 +333,39 @@ void buildMeshlets(Model& model)
             c.lod.center = vec3(b.center[0], b.center[1], b.center[2]);
             c.lod.radius = b.radius;
             c.lod.parentError = kLodRootError;
+            c.lod.group = kNoLodGroup;
+            c.lod.selfGroup = kNoLodGroup;
         }
         prim.meshletCount = static_cast<u32>(clusters.size());
         const f32 radius = glm::length(prim.boundsMax - prim.boundsMin) * 0.5f;
-        prim.lodLevels = buildLods(source, clusters, radius);
+        std::vector<std::vector<u32>> groups;
+        prim.lodLevels = buildLods(source, clusters, radius, groups);
         prim.lodMeshletCount = static_cast<u32>(clusters.size());
+
+        // Groups, and what each depends on: the groups of the meshlets made from it.
+        std::vector<std::vector<u32>> dependencies(groups.size());
+        for (const Cluster& c : clusters) {
+            if (c.lod.selfGroup != kNoLodGroup) {
+                std::vector<u32>& d = dependencies[c.lod.selfGroup];
+                if (std::find(d.begin(), d.end(), c.lod.group) == d.end()) {
+                    d.push_back(c.lod.group);
+                }
+            }
+        }
+        prim.groupCount = static_cast<u32>(groups.size());
+        for (usize g = 0; g < groups.size(); ++g) {
+            LodGroup group;
+            group.firstMember = static_cast<u32>(model.groupMembers.size());
+            group.memberCount = static_cast<u32>(groups[g].size());
+            group.firstDependency = static_cast<u32>(model.groupDependencies.size());
+            group.dependencyCount = static_cast<u32>(dependencies[g].size());
+            group.root = g + 1 == groups.size() ? 1 : 0;
+            for (u32 c : groups[g]) {
+                model.groupMembers.push_back(prim.firstMeshlet + c); // clusters are emitted in order below
+            }
+            model.groupDependencies.insert(model.groupDependencies.end(), dependencies[g].begin(), dependencies[g].end());
+            model.lodGroups.push_back(group);
+        }
 
         for (Cluster& c : clusters) {
             const u32 triangleCount = static_cast<u32>(c.triangles.size() / 3);
@@ -322,6 +395,28 @@ void buildMeshlets(Model& model)
     }
     // Shaders read the triangle bytes as 32-bit words: pad to a whole word.
     model.meshletTriangles.resize((model.meshletTriangles.size() + 3) & ~usize(3), 0);
+    buildPages(model);
+}
+
+std::vector<Meshlet> pageMeshlets(const Model& model)
+{
+    std::vector<Meshlet> out(model.meshlets.begin(), model.meshlets.end());
+    for (const LodGroup& group : model.lodGroups) {
+        u32 vertices = 0;
+        for (u32 i = 0; i < group.memberCount; ++i) {
+            vertices += model.meshlets[model.groupMembers[group.firstMember + i]].vertexCount;
+        }
+        u32 vertexCursor = 0;
+        u32 triangleCursor = vertices * static_cast<u32>(sizeof(Vertex));
+        for (u32 i = 0; i < group.memberCount; ++i) {
+            Meshlet& m = out[model.groupMembers[group.firstMember + i]];
+            m.vertexOffset = vertexCursor;
+            m.triangleOffset = triangleCursor;
+            vertexCursor += m.vertexCount;
+            triangleCursor += m.triangleCount * 3;
+        }
+    }
+    return out;
 }
 
 } // namespace ember::asset

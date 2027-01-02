@@ -48,7 +48,7 @@ headline features (Nanite, Lumen, Virtual Shadow Maps, TSR).
 - [x] Cluster LOD DAG (meshoptimizer partitioning + simplification, GPU cut in the task shader)
       ([design](design/cluster-lod.md))
 - [x] Compute software rasterizer for tiny triangles ([design](design/software-raster.md))
-- [ ] Cluster page streaming
+- [x] Cluster page streaming ([design](design/cluster-streaming.md))
 
 ## Content essentials (before Phase 7)
 Everyday content a game needs, which the UE5-feature phases skip. Worth doing before GI and VSM:
