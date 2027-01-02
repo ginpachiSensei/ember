@@ -210,6 +210,7 @@ struct Pipelines {
     PipelineHandle ddgiTrace; // DDGI probe update (ddgi.slang)
     PipelineHandle ddgiIrradiance;
     PipelineHandle ddgiDepth;
+    PipelineHandle ddgiRelocate;
 
     // Every pipeline that must exist; the mesh shader ones are listed separately (they're optional).
     auto required()
@@ -229,7 +230,7 @@ struct Pipelines {
                           &mesh.visibility[0], &mesh.visibility[1], &mesh.visibility[2]};
     }
     auto softwareRaster() { return std::array{&swRaster, &swReset, &swClearTiles, &swMerge}; }
-    auto rayTracing() { return std::array{&rayTraced, &ddgiTrace, &ddgiIrradiance, &ddgiDepth}; }
+    auto rayTracing() { return std::array{&rayTraced, &ddgiTrace, &ddgiIrradiance, &ddgiDepth, &ddgiRelocate}; }
 };
 
 // GPU-written draw lists for one pass: per list a 16-byte header in `args` (the indirect arguments
@@ -306,6 +307,7 @@ struct Renderer::Impl {
     struct Ddgi {
         std::array<TextureHandle, 2> irradiance;
         std::array<TextureHandle, 2> depth;
+        BufferHandle offsets; // vec4 per probe: relocation's offset from the grid position
         u32 index = 0;      // this frame writes [index] and reads [1 - index]
         bool valid = false; // [1 - index] holds a converged-ish grid for this volume
         vec3 origin{0.0f};
@@ -528,6 +530,7 @@ void Renderer::Impl::shutdown()
     for (TextureHandle texture : {ddgi.irradiance[0], ddgi.irradiance[1], ddgi.depth[0], ddgi.depth[1]}) {
         device.destroyTexture(texture);
     }
+    device.destroyBuffer(ddgi.offsets);
     destroyPipelines(pipelines);
     for (auto* buffers : {&frameBuffers, &lightBuffers, &drawBuffers, &viewBuffers, &statsReadback, &jointBuffers,
                           &skinnedVertexBuffers, &skinnedPrevBuffers}) {
@@ -601,6 +604,10 @@ void Renderer::Impl::fitDdgiVolume(vec3 lo, vec3 hi)
     }
     if (counts != ddgi.counts) {
         const u32 probes = counts.x * counts.y * counts.z;
+        device.destroyBuffer(ddgi.offsets);
+        ddgi.offsets = device.createBuffer({.size = u64(probes) * sizeof(vec4),
+                                            .usage = BufferUsage::Storage | BufferUsage::TransferDst,
+                                            .debugName = "DDGI probe offsets"});
         ddgi.tilesPerRow = static_cast<u32>(std::ceil(std::sqrt(static_cast<f32>(probes))));
         const u32 rows = (probes + ddgi.tilesPerRow - 1) / ddgi.tilesPerRow;
         for (u32 i = 0; i < 2; ++i) {
@@ -935,6 +942,7 @@ bool Renderer::Impl::createPipelines()
         p.ddgiTrace = device.createComputePipeline({{ddgiShader, "csTrace"}, "DDGI trace"});
         p.ddgiIrradiance = device.createComputePipeline({{ddgiShader, "csUpdateIrradiance"}, "DDGI irradiance"});
         p.ddgiDepth = device.createComputePipeline({{ddgiShader, "csUpdateDepth"}, "DDGI depth"});
+        p.ddgiRelocate = device.createComputePipeline({{ddgiShader, "csRelocate"}, "DDGI relocation"});
     }
 
     const auto required = p.required();
@@ -1751,7 +1759,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         r.stats.streamingEvictions = s.evictions;
     }
     // Ray tracing: the TLAS is only built when something traces it (buildDrawList adds the instances).
-    r.rtThisFrame = device.features().rayQuery && (settings.debugView == DebugView::RayTraced || settings.ddgi);
+    r.rtThisFrame = device.features().rayQuery && (settings.debugView == DebugView::RayTraced || settings.debugView == DebugView::DdgiProbes || settings.ddgi);
     if (r.rtThisFrame) {
         if (!r.rtScene) {
             r.rtScene = std::make_unique<RtScene>(device);
@@ -2038,6 +2046,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     // --- DDGI (ddgi.slang): trace the probes' rays, then fold them into the probe atlases -----------
     RGTexture ddgiIrradiance; // this frame's atlases, which the shading samples
     RGTexture ddgiDepth;
+    RGBuffer ddgiOffsets;
     const bool ddgiOn = r.rtThisFrame && settings.ddgi && r.rtScene->instanceCount() > 0;
     if (ddgiOn) {
         vec3 lo(std::numeric_limits<f32>::max());
@@ -2065,6 +2074,15 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         ddgiIrradiance = graph.importTexture("DDGI irradiance", d.irradiance[d.index]);
         ddgiDepth = graph.importTexture("DDGI depth", d.depth[d.index]);
         const RGTexture rayResults = graph.createTexture("DDGI rays", {.width = rays, .height = probes, .format = Format::RGBA32Float});
+        ddgiOffsets = graph.importBuffer("DDGI probe offsets", d.offsets);
+        // Offsets start at the grid (a refit, or relocation switched off).
+        if (!d.valid || !settings.ddgiRelocation) {
+            graph.addPass("DDGI offsets reset", RGQueue::Graphics,
+                          [&](RGBuilder& b) { b.write(ddgiOffsets, ResourceState::TransferDst); },
+                          [offsets = ddgiOffsets, bytes = u64(probes) * sizeof(vec4)](RGContext& ctx) {
+                              ctx.cmd.fillBuffer(ctx.buffer(offsets), 0, bytes, 0);
+                          });
+        }
 
         gpu::DdgiPush base{};
         base.frame = frameAddress;
@@ -2095,6 +2113,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         graph.addPass("DDGI trace", RGQueue::Graphics,
                       [&](RGBuilder& b) {
                           b.read(rtStructure);
+                          b.read(ddgiOffsets);
                           b.read(irradiancePrev);
                           b.read(depthPrev);
                           b.read(environment);
@@ -2110,6 +2129,20 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                           ctx.cmd.pushConstants(push);
                           ctx.cmd.dispatch((rays + 31) / 32, probes);
                       });
+        if (settings.ddgiRelocation) {
+            graph.addPass("DDGI relocation", RGQueue::Graphics,
+                          [&](RGBuilder& b) {
+                              b.read(rayResults);
+                              b.write(ddgiOffsets);
+                          },
+                          [rp, base, rayResults, probes](RGContext& ctx) {
+                              gpu::DdgiPush push = base;
+                              push.rays = ctx.sampledIndex(rayResults);
+                              ctx.cmd.bindPipeline(rp->pipelines.ddgiRelocate);
+                              ctx.cmd.pushConstants(push);
+                              ctx.cmd.dispatch((probes + 63) / 64);
+                          });
+        }
         graph.addPass("DDGI irradiance", RGQueue::Graphics,
                       [&](RGBuilder& b) {
                           b.read(rayResults);
@@ -2147,6 +2180,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         if (ddgiIrradiance.isValid()) {
             b.read(ddgiIrradiance);
             b.read(ddgiDepth);
+            b.read(ddgiOffsets);
         }
     };
 
@@ -2816,7 +2850,7 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     }
 
     // Ray traced debug view: primary rays against the TLAS, shaded simply, over the shaded image.
-    if (rtStructure.isValid() && settings.debugView == DebugView::RayTraced) {
+    if (rtStructure.isValid() && (settings.debugView == DebugView::RayTraced || settings.debugView == DebugView::DdgiProbes)) {
         graph.addPass("Ray traced view", RGQueue::Graphics,
                       [&](RGBuilder& b) {
                           b.read(rtStructure);
@@ -3072,6 +3106,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     frame.ddgiNormalBias = 0.05f * r.ddgi.spacing.x;
     frame.ddgiViewBias = 0.2f * r.ddgi.spacing.x;
     frame.ddgiMaxDistance = 1.5f * glm::length(r.ddgi.spacing);
+    frame.ddgiProbeOffsets = ddgiOn ? device.deviceAddress(r.ddgi.offsets) : 0;
+    frame.ddgiMinFrontDistance = 0.3f * r.ddgi.spacing.x;
     // The atlases just written become next frame's history.
     if (ddgiOn) {
         r.ddgi.index = 1 - r.ddgi.index;

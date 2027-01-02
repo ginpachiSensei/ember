@@ -93,6 +93,7 @@ enum class DebugView : u32 {
     Rasterizer,      // visibility buffer: which rasterizer drew the pixel (blue = hardware, orange = software)
     GlobalIllumination, // diffuse irradiance: screen-space GI, or the irradiance map x SSAO without it
     RayTraced,          // primary rays against the ray tracing scene (devices with ray queries)
+    DdgiProbes,         // the ray traced view plus the DDGI probes (red: inactive, inside geometry)
 };
 
 struct RenderSettings {
@@ -130,6 +131,7 @@ struct RenderSettings {
     u32 ddgiRaysPerProbe = 128; // per frame, up to 256
     u32 ddgiMaxProbes = 4096;   // the grid's spacing grows until it fits
     f32 ddgiHysteresis = 0.97f; // how much of last frame's irradiance a probe keeps
+    bool ddgiRelocation = true; // move probes out of geometry and away from surfaces
     bool taa = true;
     bool bloom = true;
     f32 bloomStrength = 0.04f;

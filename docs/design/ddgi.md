@@ -68,7 +68,17 @@ Each frame has three passes:
      bilinear filtering wraps correctly with no separate border pass.
    - A probe with more than a quarter of its rays on back faces is inside something. Alpha 0 marks
      it, and sampling leaves it out.
-3. **Depth** (`csUpdateDepth`): the same over a 16x16 map, storing the mean and mean square of the
+3. **Relocation** (`csRelocate`, RTXGI's rules): one thread per probe, from this frame's rays. The
+   probe keeps an offset from its grid position (at most 45% of a cell, an ellipsoid):
+   - **Inside geometry** (over a quarter of its rays on back faces): it moves through the closest
+     back face, a little past it.
+   - **Closer than `ddgiMinFrontDistance`** (30% of the spacing) to a surface: it moves towards its
+     farthest hit, if that points away from the closest one, one step per frame.
+   - **Otherwise:** back towards the grid, as far as the clearance allows.
+
+   Offsets start at zero when the grid is refitted. Tracing and sampling use the moved positions;
+   the cell a point falls in is still picked on the grid.
+4. **Depth** (`csUpdateDepth`): the same over a 16x16 map, storing the mean and mean square of the
    hit distance.
    - The lobe is much sharper: cos^50.
    - Distances are clamped to 1.5 probe diagonals.
@@ -129,10 +139,23 @@ SSAO still multiplies it, as short-range occlusion.
 
 ## Limits
 
-- **Probes just in front of a surface.** Probes inside geometry are turned off, but probes a few
-  centimeters in front of a surface can still leave faint streaks on it. You can see them in view
-  16 on the room's tall box. The fix is probe relocation: moving each probe out of nearby geometry
-  (RTXGI does this).
+- **Streaks on faces that cut through the grid.** In the room, view 16 shows faint, jagged
+  vertical bands on the two boxes' side faces (rotated 15-20 degrees to the grid). Relocation
+  doesn't remove them. Measured as horizontal-gradient energy on each face:
+
+  | Change | Result |
+  | --- | --- |
+  | Relocation on | no change |
+  | 256 rays, hysteresis 0.995 | ~30% less (part of it is noise) |
+  | RG32F depth moments | no change |
+  | Larger normal bias | worse (faceted patterns) |
+  | 8x the probes (0.28 m) | small box halved; tall box's band breaks into blobs along a probe column |
+
+  They follow the grid: where a face crosses a cell plane, the 8 probes around a point change, and
+  probes just in front of the face are weighted by a grazing-angle visibility test. It's a known
+  DDGI limit at this density. In the lit image SSGI covers these surfaces, so they aren't visible
+  there. Options: a denser grid near the camera (cascades), or RTXGI-style "probe variability" to
+  skip probes that disagree.
 - **One grid.** It stretches over the whole scene, so large scenes get coarse probes. Camera-
   following cascades (scrolling grids) would fix that.
 - **Lighting at ray hits.** Only the sun is shaded; local point and spot lights aren't.
@@ -143,10 +166,15 @@ SSAO still multiplies it, as short-range occlusion.
 
 ## Flags and views
 
-- **Flags:** `--no-ddgi`. Settings: `ddgi`, `ddgiRaysPerProbe`, `ddgiMaxProbes`, `ddgiHysteresis`.
+- **Flags:** `--no-ddgi`, `--no-ddgi-relocation`, `--ddgi-rays <n>`, `--ddgi-max-probes <n>`,
+  `--ddgi-hysteresis <h>`. Settings: `ddgi`, `ddgiRaysPerProbe`, `ddgiMaxProbes`,
+  `ddgiHysteresis`, `ddgiRelocation`.
   The editor has a DDGI checkbox and sliders, and shows the grid size in the stats.
 - **Views:** view 15 ("GI") shows the diffuse irradiance. View 16 ("Ray traced") shows primary rays
-  against the ray tracing scene, lit by the sun, DDGI and emission: exactly what GI rays see.
+  against the ray tracing scene, lit by the sun, DDGI and emission: exactly what GI rays see. View
+  17 ("DDGI probes") adds every probe as a sphere showing its irradiance map, at its relocated
+  position: blue if relocation moved it, red if it's inactive (inside geometry; hidden by the
+  surface it's in).
 - **Test scene:** sandbox `--room` builds the room scene.
 
 ## References

@@ -145,6 +145,9 @@ struct FrameData {
     float ddgiViewBias;
     float ddgiMaxDistance; // depth moments are clamped to this
     uint pad4;
+    float4* ddgiProbeOffsets;   // per probe: where relocation moved it from its grid position (xyz)
+    float ddgiMinFrontDistance; // relocation keeps probes at least this far from surfaces
+    uint pad5;
 };
 
 // ---------------------------------------------------------------------------------------------

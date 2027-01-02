@@ -528,7 +528,7 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
                                "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles",
-                               "LOD levels", "Motion vectors", "Rasterizer", "GI", "Ray traced"};
+                               "LOD levels", "Motion vectors", "Rasterizer", "GI", "Ray traced", "DDGI probes"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);
@@ -551,6 +551,7 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
                               "can't see. Needs ray queries.");
         if (settings.ddgi) {
             ImGui::SliderFloat("DDGI hysteresis", &settings.ddgiHysteresis, 0.5f, 0.995f, "%.3f");
+            ImGui::Checkbox("DDGI probe relocation", &settings.ddgiRelocation);
             int rays = static_cast<int>(settings.ddgiRaysPerProbe);
             if (ImGui::SliderInt("DDGI rays per probe", &rays, 32, 256)) {
                 settings.ddgiRaysPerProbe = static_cast<u32>(rays);
