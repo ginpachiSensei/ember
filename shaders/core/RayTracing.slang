@@ -20,6 +20,7 @@ struct RtHit {
 struct RtSurface {
     float3 position; // world space
     float3 normal;   // world space, interpolated, facing the ray
+    bool backFace;   // the ray hit the back of a single-sided surface (it started inside something)
     float2 uv;
     Material material;
 };
@@ -121,11 +122,17 @@ RtSurface rtSurface(FrameData frame, RtHit hit, float3 direction)
     float3x3 cofactor = float3x3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
     float3 n = a.normal * w.x + b.normal * w.y + c.normal * w.z;
     s.normal = normalize(mul(transpose(cofactor), n));
+    // glTF front faces wind counter-clockwise: the geometric normal says which side was hit.
+    float3 geometric = mul(transpose(cofactor), cross(b.position - a.position, c.position - a.position));
+    if (determinant(m) < 0.0) {
+        geometric = -geometric; // a mirroring transform flips the winding
+    }
+    s.material = instance.materials[geometry.material];
+    s.backFace = dot(geometric, direction) > 0.0 && (s.material.flags & MATERIAL_DOUBLE_SIDED) == 0;
     if (dot(s.normal, direction) > 0.0) {
-        s.normal = -s.normal; // back faces (double-sided surfaces, or the inside of a wall)
+        s.normal = -s.normal; // face the ray (double-sided surfaces, or the inside of a wall)
     }
     s.uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
-    s.material = instance.materials[geometry.material];
     return s;
 }
 

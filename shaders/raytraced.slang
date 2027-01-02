@@ -1,7 +1,8 @@
 // The ray traced debug view (DebugView::RayTraced): one primary ray per pixel against the ray
-// tracing scene, shaded with the sun (and a ray traced shadow), the irradiance map and emission.
+// tracing scene, shaded with the sun (and a ray traced shadow), DDGI (or the irradiance map) and emission.
 // Shows exactly what GI rays see: the models' proxies, without blended surfaces or skinned meshes.
 
+#include "core/Ddgi.slang"
 #include "core/RayTracing.slang"
 #include "core/Sky.slang"
 
@@ -37,7 +38,8 @@ void csRayTraced(uint3 id : SV_DispatchThreadID)
         float NdotL = saturate(dot(s.normal, L));
         float3 origin = s.position + s.normal * (0.01 + 0.001 * hit.t);
         float shadow = NdotL > 0.0 && !rtOccluded(frame, origin, L, 0.0, 1e30) ? 1.0 : 0.0;
-        float3 ambient = sampleCube(frame.irradianceMap, frame.clampSampler, s.normal, 0).rgb * frame.iblIntensity;
+        float3 ambient = ddgiEnabled(frame) ? ddgiIrradiance(frame, s.position, s.normal, -direction)
+                                            : sampleCube(frame.irradianceMap, frame.clampSampler, s.normal, 0).rgb * frame.iblIntensity;
         color = albedo / PI * (frame.sunColor * frame.sunIntensity * NdotL * shadow) + albedo * ambient + rtEmissive(frame, s);
     }
     gStorage[pc.target][id.xy] = float4(color, 1.0);

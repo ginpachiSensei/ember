@@ -124,6 +124,12 @@ struct RenderSettings {
     bool ssgi = true;
     f32 ssgiRadius = 3.0f;    // longest ray, meters
     f32 ssgiThickness = 0.3f; // how deep a surface is assumed to be behind the depth buffer, meters
+    // DDGI: a ray traced irradiance probe grid over the scene (devices with ray queries). Lights
+    // what SSGI can't see (its misses, transparent surfaces) and replaces the irradiance map.
+    bool ddgi = true;
+    u32 ddgiRaysPerProbe = 128; // per frame, up to 256
+    u32 ddgiMaxProbes = 4096;   // the grid's spacing grows until it fits
+    f32 ddgiHysteresis = 0.97f; // how much of last frame's irradiance a probe keeps
     bool taa = true;
     bool bloom = true;
     f32 bloomStrength = 0.04f;
@@ -186,6 +192,8 @@ struct RenderStats {
     u32 rtInstances = 0;  // in this frame's TLAS
     u32 rtBlasBuilds = 0; // models whose BLASes were built this frame
     u64 rtTriangles = 0;  // proxy triangles of the models with built BLASes
+    uvec3 ddgiProbes{0};  // DDGI grid (0: off)
+    f32 ddgiSpacing = 0.0f; // largest axis spacing, meters
     u32 streamedModels = 0;
     u32 streamedGroups = 0;   // DAG groups of the streamed models
     u32 residentGroups = 0;

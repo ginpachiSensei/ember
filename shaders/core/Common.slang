@@ -133,6 +133,18 @@ struct FrameData {
     RtInstance* rtInstances; // ray tracing (core/RayTracing.slang): per TLAS instance (customIndex)
     uint scene;              // the TLAS in gScenes; NO_TEXTURE: no ray tracing
     uint pad3;
+
+    // DDGI probe grid (ddgi.slang, core/Ddgi.slang)
+    float3 ddgiOrigin;     // world position of probe (0, 0, 0)
+    uint ddgiIrradiance;   // sampled: this frame's irradiance atlas; NO_TEXTURE: no DDGI
+    float3 ddgiSpacing;    // between probes, per axis
+    uint ddgiDepth;        // sampled: this frame's depth moments atlas
+    uint3 ddgiCounts;      // probes per axis
+    uint ddgiTilesPerRow;  // atlas layout: probe i is tile (i % tilesPerRow, i / tilesPerRow)
+    float ddgiNormalBias;  // sample offsets, meters
+    float ddgiViewBias;
+    float ddgiMaxDistance; // depth moments are clamped to this
+    uint pad4;
 };
 
 // ---------------------------------------------------------------------------------------------

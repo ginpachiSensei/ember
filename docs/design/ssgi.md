@@ -22,8 +22,8 @@ The work runs at half resolution, after the view depth pass and before shading.
      growing with distance).
    - **Hit:** the hit point is reprojected into last frame's image (the TAA history) and that
      lit color is read.
-   - **Miss** (including rays that leave the screen): the prefiltered environment in the ray's
-     direction.
+   - **Miss** (including rays that leave the screen): DDGI's irradiance at the pixel when DDGI is
+     on ([ddgi.md](ddgi.md)), otherwise the prefiltered environment in the ray's direction.
    - Very bright samples are clamped to luminance 16, so a sun highlight doesn't ring through
      the temporal filter.
 2. **Temporal** (`csTemporal`). Each texel's point is reprojected with the camera, and it blends
