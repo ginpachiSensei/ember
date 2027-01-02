@@ -31,6 +31,8 @@ struct PassTime {
     bool seen = false;        // in the latest timings
 };
 
+class RemoteControl;
+
 struct EngineStats {
     std::array<f32, 120> frameTimesMs{}; // ring buffer; frameTimeIndex = the oldest
     usize frameTimeIndex = 0;
@@ -61,7 +63,7 @@ public:
 private:
     friend int run(Application& app, const EngineDesc& desc);
 
-    Engine() = default;
+    Engine(); // out of line, like the destructor: RemoteControl is incomplete here
     bool init(const EngineDesc& desc);
     void loop(Application& app);
     void renderFrame();
@@ -76,6 +78,7 @@ private:
     std::unique_ptr<JobSystem> m_jobs;
     std::unique_ptr<asset::AssetManager> m_assets;
     World m_world;
+    std::unique_ptr<RemoteControl> m_remote; // with EngineDesc::remotePort
     EngineStats m_stats;
     bool m_imguiReady = false;
     bool m_screenshotRequested = false;

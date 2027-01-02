@@ -72,6 +72,7 @@ without them glass, foliage edges and characters can't render correctly.
 ## Phase 9: Game layer
 - [x] `runtime` module: the engine owns its services and the frame loop; apps implement `Application`
       ([design](design/runtime-module.md))
+- [x] Tools for AI agents: MCP server (`tools/mcp`) and the remote control port (`engine/remote`)
 - [ ] Jolt physics, animation, audio (miniaudio), scripting, ImGui editor
 
 ## Phase 10: Scale

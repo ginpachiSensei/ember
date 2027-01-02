@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ember": {
+      "command": "uv",
+      "args": ["run", "--script", "tools/mcp/ember_mcp.py"]
+    }
+  }
+}

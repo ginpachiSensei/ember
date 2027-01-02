@@ -21,6 +21,7 @@ add_subdirectory(external)
 
 # Engine modules, lowest layer first. A module may only depend on modules above it in this list.
 add_subdirectory(engine/core)
+add_subdirectory(engine/remote)
 add_subdirectory(engine/platform)
 add_subdirectory(engine/rhi)
 add_subdirectory(engine/scene)

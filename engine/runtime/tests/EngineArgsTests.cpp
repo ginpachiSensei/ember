@@ -33,6 +33,19 @@ TEST_CASE("an engine flag missing its value is left for the app to report")
     CHECK_FALSE(desc.capture.enabled());
 }
 
+TEST_CASE("remote control is off unless asked for, and takes a real port")
+{
+    EngineDesc desc;
+    CHECK_FALSE(desc.remotePort);
+    const char* tooBig[] = {"app.exe", "--remote", "70000"};
+    CHECK(parseEngineArgs(3, tooBig, desc) == std::vector<std::string>{"--remote", "70000"});
+    CHECK_FALSE(desc.remotePort);
+    const char* argv[] = {"app.exe", "--remote", "0", "--remote-exit"};
+    CHECK(parseEngineArgs(4, argv, desc).empty());
+    CHECK(desc.remotePort == u16{0});
+    CHECK(desc.remoteExit);
+}
+
 TEST_CASE("no arguments")
 {
     const char* argv[] = {"app.exe"};

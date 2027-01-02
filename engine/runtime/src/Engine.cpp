@@ -1,5 +1,7 @@
 #include "ember/runtime/Engine.h"
 
+#include "RemoteControl.h"
+
 #include "ember/core/Log.h"
 #include "ember/core/Profile.h"
 #include "ember/debugui/Theme.h"
@@ -26,6 +28,8 @@ std::filesystem::path screenshotName()
 }
 
 } // namespace
+
+Engine::Engine() = default;
 
 Engine::~Engine()
 {
@@ -81,6 +85,7 @@ bool Engine::init(const EngineDesc& desc)
 // Services go in the reverse of their dependencies, whatever the order of the members.
 void Engine::shutdown()
 {
+    m_remote.reset();
     if (m_device) {
         m_device->waitIdle();
     }
@@ -115,6 +120,9 @@ void Engine::loop(Application& app)
         if (m_window->shouldClose()) {
             break;
         }
+        if (m_remote) {
+            m_remote->update(*this);
+        }
         if (m_window->isMinimized()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
             continue;
@@ -132,6 +140,9 @@ void Engine::loop(Application& app)
 
         // 3. The game.
         app.onUpdate(*this, dt);
+        if (m_remote) {
+            m_remote->overrideCamera(*this);
+        }
         // Automated captures step animations by a fixed 60 Hz, so the same frame count gives the same pose.
         m_world.updateAnimations(m_desc.capture.enabled() ? 1.0f / 60.0f : dt);
 
@@ -169,9 +180,11 @@ void Engine::renderFrame()
         requestQuit(); // this is the last frame
     }
 
+    const bool hideUi = (capture.enabled() && !capture.includeUi) || (m_remote && m_remote->prepareFrame(*this, settled));
+
     if (rhi::CommandList* cmd = m_device->beginFrame()) {
         m_renderer->render(*cmd, m_world.renderScene());
-        if (!capture.enabled() || capture.includeUi) {
+        if (!hideUi) {
             m_device->renderImGui(*cmd);
         }
         m_renderer->recordCapture(*cmd);
@@ -239,6 +252,9 @@ int run(Application& app, const EngineDesc& desc)
     if (!app.onInit(engine)) {
         EMBER_LOG_ERROR("Application startup failed");
         return 1;
+    }
+    if (desc.remotePort) { // the scene exists now, so the first request can use it
+        engine.m_remote = RemoteControl::start(engine);
     }
     engine.loop(app);
     engine.device().waitIdle();

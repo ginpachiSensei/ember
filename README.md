@@ -4,6 +4,20 @@ A learning-focused, modern game engine in C++20 with Vulkan 1.3.
 The long-term goal is to understand and implement the ideas behind UE5-class tech
 (GPU-driven rendering, virtualized geometry, dynamic GI, virtual shadow maps).
 
+![A valley of photoscanned rocks and plants, rendered in real time by Ember](docs/images/valley.jpg)
+*Photoscanned valley: 36,000 draws and 23 million triangles in this frame, after culling and LOD.*
+
+| | |
+|---|---|
+| ![A damaged sci-fi helmet under an HDR sky](docs/images/helmet.jpg) **PBR materials** with image-based lighting, clustered lights, cascaded shadows, glass and TAA | ![A closed room lit through a window, with red and green light bouncing off the walls](docs/images/room-gi.jpg) **Dynamic global illumination**: ray-traced probes (DDGI) plus screen-space GI. The only light is the sun through a window |
+| ![City blocks and spheres, each meshlet in its own color](docs/images/meshlets.jpg) **GPU-driven geometry**: mesh shaders, Hi-Z occlusion culling, and streamed cluster LOD in the style of Nanite (debug view: meshlets) | ![The same room with its grid of light probes shown as spheres](docs/images/ddgi-probes.jpg) **Built-in debug views** for every major system (here: the DDGI probes) |
+
+![The editor: performance, memory and render graph panels around the viewport, with the scene tree and inspector](docs/images/editor.jpg)
+
+<sub>Valley models: [Poly Haven](https://polyhaven.com) (CC0). Helmet: "Damaged Helmet" by ctxwing, based on
+theblueturtle_'s model, from the Khronos [glTF Sample Assets](https://github.com/KhronosGroup/glTF-Sample-Assets)
+(CC BY 4.0 / CC BY-NC 4.0).</sub>
+
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the engine is structured
 - [docs/ROADMAP.md](docs/ROADMAP.md): phases and what's done
 
@@ -80,3 +94,37 @@ allowed). The sandbox's `--orbit <seconds>` circles the camera around the scene,
 LOD tests. For stable numbers, add `--no-vsync` (an idle GPU
 clocks down) and `--no-async-compute` (overlapping passes inflate each other's times). Example:
 `ember_sandbox --stress 64 --no-vsync --no-async-compute --gpu-times --capture out.png --frames 1500`.
+
+## Working with AI agents
+
+[AGENTS.md](AGENTS.md) tells coding agents how the engine is built, laid out and verified. Most agents
+read it on their own (Claude Code does through `CLAUDE.md`).
+
+`tools/mcp/ember_mcp.py` is an [MCP](https://modelcontextprotocol.io) server that gives agents tools:
+
+| Tool | What it does |
+|---|---|
+| `build` | configures if needed, builds, and returns only the errors and warnings |
+| `run_tests` | runs the unit tests |
+| `screenshot` | renders a scene off screen from any camera or debug view and returns the image |
+| `list_assets` | lists cooked assets with their Guids, and scene files |
+| `launch`, `connect`, `stop` | keeps a sandbox running for the live tools below |
+| `list_entities`, `get_entity`, `create_entity`, `update_entity`, `delete_entity` | reads and edits the running scene |
+| `describe_components`, `set_component`, `remove_component` | the same for components, including ones your game registers |
+| `live_screenshot`, `set_camera` | looks at the running scene from anywhere |
+| `save_scene` | writes the running scene to `content/scenes/` |
+
+It needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`), which fetches Python and the
+server's dependencies. Claude Code finds the server through `.mcp.json` and asks before using it the
+first time. In other agents, add a stdio server with this command, run from the repo root:
+
+```
+uv run --script tools/mcp/ember_mcp.py
+```
+
+To let an agent edit a scene you have open yourself, start the app with `--remote 47800` and ask the agent
+to connect to port 47800. Every program built on `ember::runtime` has this flag. It is off by default and only
+accepts connections from the same machine, but there is no password: while it is on, any program you
+run can change the scene.
+
+Do the first build from a terminal: it compiles every dependency. Full logs and captures go to `build/agent/`.

@@ -18,6 +18,10 @@ using Json = nlohmann::json;
 Json serialize(const void* object, const TypeInfo& type);
 void deserialize(void* object, const TypeInfo& type, const Json& json);
 
+// What deserialize() would skip over: unknown fields and values of the wrong type. Returns the first
+// problem, or an empty string. For input where a typo should be an error, not a default.
+std::string checkJson(const TypeInfo& type, const Json& json);
+
 template <Reflected T>
 Json toJson(const T& object)
 {

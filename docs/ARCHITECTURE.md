@@ -36,6 +36,7 @@ asset        cooked formats, AssetManager (async, ref-counted, hot reload), glTF
 debugui      Dear ImGui theme + reflection-driven inspector
 rhi          Vulkan device, queues + timelines, swapchain, bindless table, command lists, resources, heaps
 platform     window, input, files, threads, time
+remote       localhost control port: JSON lines over TCP, on its own thread (transport only)
 core         types, log, assert, handles, memory (allocators + tracking), jobs, math, Guid, reflection, JSON
 
 tools/       ember_cooker (links core + asset only), fetch-sample-content.ps1
@@ -352,6 +353,11 @@ Each frame, in `Engine::loop`:
 4. Transforms -> model and environment residency -> render scene -> frame stats.
 5. `onImGui`.
 6. Render, plus screenshots and automated captures (`--capture`).
+
+With `--remote <port>`, step 1 also runs the requests that came in over the control port
+(`RemoteControl`): another program, such as the MCP server in `tools/mcp`, can list and edit entities,
+take screenshots and save the scene. They run on the main thread between frames, so they never race with
+the game, and they go through reflection, so a game's own registered components work too.
 
 `apps/sandbox` is the first such program: its scenes, fly camera and editor panels. A separate
 editor or game is a new folder in `apps/` that links `ember::runtime`. The reasoning behind the
