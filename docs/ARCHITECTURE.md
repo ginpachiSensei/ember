@@ -126,7 +126,8 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
   ```
   [IBL bake, only when the sky changes]   [light culling: lights -> 16x9x24 clusters]
   skinning (compute: skinned vertices + last frame's positions, only when something is skinned)
-  cull (early) -> visibility (early) -> Hi-Z pyramid -> cull (late) -> visibility (late)
+  cull (early) -> visibility (early) -> software raster (early) -> Hi-Z pyramid
+  -> cull (late) -> visibility (late) -> software raster (late) -> software raster merge
   -> view depth -> [SSAO -> SSAO blur]
                    [cull (shadows)] -> shadow cascades (4 in one atlas)   <- overlaps SSAO
   material resolve (compute: per pixel, sun + CSM, clustered lights, IBL x SSAO, sky; HDR + motion vectors)
@@ -158,7 +159,7 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     main pass (~1.0 vs 0.8-1.0 ms; clocks vary from run to run). So nothing is gained yet. The
     payoff comes with dense geometry: tiny triangles make the forward pass shade 2x2 quads that
     are mostly empty, while the resolve shades each pixel once. That is the case the cluster LOD
-    DAG and the software rasterizer are for, and both will feed this same cluster list and id format.
+    DAG and the software rasterizer are for; both feed this same cluster list and id format.
 - **Cluster LOD** (Phase 6; [design](design/cluster-lod.md)). Each primitive's meshlets are the
   bottom level of a DAG built by the cooker (meshoptimizer 1.3): group ~16 meshlets
   (`meshopt_partitionClusters`), lock the vertices they share with other groups, simplify the group
@@ -185,6 +186,20 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     only along silhouettes and in faint shading.
   - Not yet: the flat test launches task workgroups for every level of every visible draw; a
     hierarchy over groups (Nanite's BVH traversal) would skip whole subtrees.
+- **Software rasterizer** (Phase 6; [design](design/software-raster.md)). In the visibility
+  passes, the task shader sends meshlets whose estimated triangle edge is under `swRasterPixels`
+  (default 1) to a compute rasterizer instead of the mesh shaders. These must be opaque or
+  double-sided, not skinned, and wholly in front of the near plane. They keep their cluster list
+  slots, so ids and the resolve are unchanged.
+  - `sw_raster.slang` runs one workgroup per meshlet: 8-bit subpixel fixed point, int64 edge
+    functions with the top-left rule, and the hardware's coverage and depth plane. It does a 64-bit
+    atomic max of depth and id into a u64 per pixel.
+  - One merge pass after the late visibility pass draws a quad per touched 8x8 tile. It writes the
+    ids and `SV_Depth` into the visibility and depth buffers (nearest wins) and clears the pixels.
+  - Id views match hardware-only captures. On `--stress 64 --no-lod` the geometry passes go from
+    0.35 to 0.25 ms. With LOD on the test meshes, few meshlets qualify, and it costs ~0.035 ms.
+  - `--no-sw-raster`, `--sw-raster-px <px>`; debug view 14 shows which rasterizer drew each pixel.
+    Needs 64-bit buffer atomics.
 - **Transparency** (glTF `BLEND` materials). Blended draws go after the binned ones in the Draw
   array, so GPU culling, the depth/visibility passes and everything opaque never see them (scenes
   without glass render exactly as before).

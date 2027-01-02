@@ -35,6 +35,8 @@ public:
     void drawIndexed(u32 indexCount, u32 instanceCount = 1, u32 firstIndex = 0, i32 vertexOffset = 0,
                      u32 firstInstance = 0);
     void dispatch(u32 groupsX, u32 groupsY = 1, u32 groupsZ = 1);
+    // Group counts from a buffer the GPU wrote (state IndirectArgument): a DispatchIndirectCommand at `offset`.
+    void dispatchIndirect(BufferHandle args, u64 offset = 0);
 
     // GPU-driven draws: the arguments come from buffers the GPU wrote (state IndirectArgument).
     // Up to maxDraws DrawIndirectCommands, `stride` bytes apart from `offset`; how many is read from
