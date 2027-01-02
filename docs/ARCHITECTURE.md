@@ -202,8 +202,9 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     ids and `SV_Depth` into the visibility and depth buffers (nearest wins) and clears the pixels.
   - Id views match hardware-only captures. On `--stress 64 --no-lod` the geometry passes go from
     0.35 to 0.25 ms. With LOD on the test meshes, few meshlets qualify, and it costs ~0.035 ms.
-- **DDGI** (Phase 7; [design](design/ddgi.md)). A grid of irradiance probes over the scene, updated
-  every frame with hardware ray queries.
+- **DDGI** (Phase 7; [design](design/ddgi.md)). Irradiance probes in 4 camera-following cascades
+  (scrolling toroidal grids, spacing doubling from 0.35 m), updated with hardware ray queries: the
+  finest every frame, the coarser ones in turn.
   - Rays trace a fixed-detail proxy of each model: one cut of its cluster LOD DAG, a BLAS per
     mesh. A TLAS is rebuilt per frame.
   - Probes keep octahedral irradiance and distance-moment maps. Sampling blends 8 probes with

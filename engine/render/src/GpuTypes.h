@@ -50,6 +50,18 @@ static_assert(sizeof(Light) == 64);
 
 inline constexpr u32 kNoTexture = ~0u; // a bindless index that means "none" (NO_TEXTURE)
 
+// One DDGI cascade: a grid of probes around the camera, snapped to whole cells. Probe storage wraps
+// around (a probe at world cell w lives in slot w mod counts), so when the grid moves only the
+// probes that enter it start over.
+inline constexpr u32 kDdgiMaxCascades = 4;
+struct DdgiCascade {
+    ivec3 originCell;     // the grid's lowest world cell (cells of `spacing` meters)
+    f32 spacing;
+    ivec3 prevOriginCell; // originCell when the cascade was last updated
+    u32 history;          // 1: its probes have history (slots that kept their world cell keep it)
+};
+static_assert(sizeof(DdgiCascade) == 32);
+
 struct FrameData {
     mat4 view;
     mat4 proj;
@@ -119,22 +131,19 @@ struct FrameData {
     u32 scene;       // ray tracing: the TLAS's index in gScenes; kNoTexture: no ray tracing
     u32 pad3;
 
-    // DDGI probe grid (ddgi.slang, core/Ddgi.slang)
-    vec3 ddgiOrigin;     // world position of probe (0, 0, 0)
-    u32 ddgiIrradiance;  // sampled index: this frame's irradiance atlas; kNoTexture: no DDGI
-    vec3 ddgiSpacing;    // between probes, per axis
-    u32 ddgiDepth;       // sampled index: this frame's depth moments atlas
-    uvec3 ddgiCounts;    // probes per axis
-    u32 ddgiTilesPerRow; // atlas layout: probe i is tile (i % tilesPerRow, i / tilesPerRow)
-    f32 ddgiNormalBias;  // sample offsets, meters
-    f32 ddgiViewBias;
-    f32 ddgiMaxDistance; // depth moments are clamped to this
+    // DDGI (ddgi.slang, core/Ddgi.slang): camera-following probe cascades
+    u32 ddgiIrradiance;       // sampled index: the irradiance atlas; kNoTexture: no DDGI
+    u32 ddgiDepth;            // sampled index: the depth moments atlas
+    u32 ddgiTilesPerRow;      // atlas layout: probe i is tile (i % tilesPerRow, i / tilesPerRow)
+    u32 ddgiCascadeCount;
+    uvec3 ddgiCounts;         // probes per axis, the same in every cascade
+    u32 ddgiProbesPerCascade; // cascade k's probes are [k * this, (k + 1) * this)
+    u64 ddgiProbeOffsets;     // vec4 per probe: where relocation moved it from its grid position (xyz)
     u32 pad4;
-    u64 ddgiProbeOffsets; // vec4 per probe: where relocation moved it from its grid position (xyz)
-    f32 ddgiMinFrontDistance; // relocation keeps probes at least this far from surfaces
     u32 pad5;
+    DdgiCascade ddgiCascades[kDdgiMaxCascades];
 };
-static_assert(sizeof(FrameData) == 1056); // 11 matrices + 22 rows of 16 bytes
+static_assert(sizeof(FrameData) == 1152); // 11 matrices + 20 rows of 16 bytes + 4 cascades of 32
 
 // --- GPU-driven rendering ------------------------------------------------------------------------
 
@@ -469,11 +478,11 @@ struct DdgiPush {
     u32 depth;      // sampled: last frame's depth atlas
     u32 target;     // storage: the atlas being updated
     u32 rayCount;   // per probe
-    u32 probeCount;
+    u32 probeCount; // probes this frame: updateCount whole cascades
     f32 hysteresis; // how much of last frame's value a texel keeps
     u32 flags;      // kDdgi*
-    u32 pad0;
-    u32 pad1;
+    u32 updateCascades; // the cascades updated this frame: 8 bits each, updateCount of them
+    u32 updateCount;
     vec4 rotation[3]; // this frame's random rotation of the ray directions (rows)
 };
 static_assert(sizeof(DdgiPush) == 96);
