@@ -63,7 +63,7 @@ captures, which otherwise use the built-in scene),
 13 = motion vectors, best with `--no-taa`; 14 = hardware vs software rasterizer; 15 = diffuse
 irradiance, to compare GI on and off; 16 = the ray traced scene, as GI rays see it; 17 = the same with the DDGI probes),
 `--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable), `--no-taa`,
-`--no-ssgi` (no screen-space GI), `--no-ddgi` (no ray-traced probe GI), `--room` (a closed room lit
+`--no-ssgi` (no screen-space GI), `--no-ddgi` (no ray-traced probe GI; `--ddgi-cascades <n>`, `--ddgi-spacing <m>`), `--room` (a closed room lit
 through a window, for GI tests), `--display <n|off>` (open the window on display n, -1 = the last,
 or off screen, without taking the focus; also the `EMBER_DISPLAY` environment variable: handy for
 automated captures).

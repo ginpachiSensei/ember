@@ -303,21 +303,28 @@ struct Renderer::Impl {
     // Ray tracing (RayTracing.h): this frame's TLAS, when something traces it. Null without ray queries.
     std::unique_ptr<RtScene> rtScene;
     bool rtThisFrame = false; // the TLAS is built this frame
-    // DDGI (ddgi.slang): the probe grid and its atlases, last frame's and this frame's, swapped each frame.
+    // DDGI (ddgi.slang): camera-following probe cascades (core/Ddgi.slang), one atlas pair for all of
+    // them, updated in place.
     struct Ddgi {
-        std::array<TextureHandle, 2> irradiance;
-        std::array<TextureHandle, 2> depth;
+        TextureHandle irradiance;
+        TextureHandle depth;
         BufferHandle offsets; // vec4 per probe: relocation's offset from the grid position
-        u32 index = 0;      // this frame writes [index] and reads [1 - index]
-        bool valid = false; // [1 - index] holds a converged-ish grid for this volume
-        vec3 origin{0.0f};
-        vec3 spacing{1.0f};
-        uvec3 counts{0};
+        uvec3 counts{0};      // probes per axis, every cascade
+        u32 cascadeCount = 0;
+        f32 spacing = 0.0f;   // the finest cascade's; each next one doubles it
         u32 tilesPerRow = 0;
-        vec3 boundsMin{0.0f}; // the scene bounds the grid was fitted to
-        vec3 boundsMax{0.0f};
+        bool valid = false;   // the atlases hold data
+        struct Cascade {
+            ivec3 originCell{0};
+            ivec3 lastOrigin{0}; // originCell when it was last updated
+            bool history = false;
+        };
+        std::array<Cascade, gpu::kDdgiMaxCascades> cascades;
+        u32 nextCoarse = 1;      // the coarse cascade whose turn it is
+        u32 updateCascades = 0;  // this frame's, 8 bits each (gpu::DdgiPush)
+        u32 updateCount = 0;
     } ddgi;
-    void fitDdgiVolume(vec3 lo, vec3 hi);
+    void placeDdgiCascades(const vec3& camera);
     f32 builtShadowBiasConstant = 0.0f; // shadow pipelines bake the depth bias in
     f32 builtShadowBiasSlope = 0.0f;
 
@@ -527,9 +534,8 @@ void Renderer::Impl::shutdown()
     models.forEach([&](GpuModel& model) { destroyModelResources(device, model); });
     streamer.reset();
     rtScene.reset();
-    for (TextureHandle texture : {ddgi.irradiance[0], ddgi.irradiance[1], ddgi.depth[0], ddgi.depth[1]}) {
-        device.destroyTexture(texture);
-    }
+    device.destroyTexture(ddgi.irradiance);
+    device.destroyTexture(ddgi.depth);
     device.destroyBuffer(ddgi.offsets);
     destroyPipelines(pipelines);
     for (auto* buffers : {&frameBuffers, &lightBuffers, &drawBuffers, &viewBuffers, &statsReadback, &jointBuffers,
@@ -576,61 +582,63 @@ void Renderer::Impl::ensureHistory(u32 width, u32 height)
     historyValid = false;
 }
 
-// Fits the DDGI grid around the scene bounds [lo, hi]: cubic cells, at most ddgiMaxProbes probes, a
-// margin around the bounds. It's only refitted when the scene leaves the grid or shrinks well
-// inside it, so a moving object doesn't throw the probes away every frame. A refit starts over.
-void Renderer::Impl::fitDdgiVolume(vec3 lo, vec3 hi)
+// Places the DDGI cascades around the camera (snapped to whole cells) and picks which to update this
+// frame: the finest always, the next coarse one in turn, and any that moved or has no history yet
+// (a moved cascade must update at once: its slots now hold new cells). (Re)creates the atlases when
+// the layout changes.
+void Renderer::Impl::placeDdgiCascades(const vec3& camera)
 {
-    const u32 maxProbes = std::max(settings.ddgiMaxProbes, 8u);
-    auto largest = [](vec3 v) { return std::max({v.x, v.y, v.z}); };
-    const bool inside = glm::all(glm::greaterThanEqual(lo, ddgi.boundsMin)) && glm::all(glm::lessThanEqual(hi, ddgi.boundsMax));
-    const bool shrunk = largest(hi - lo) * 1.5f < largest(ddgi.boundsMax - ddgi.boundsMin);
-    const bool fits = ddgi.counts.x * ddgi.counts.y * ddgi.counts.z <= maxProbes;
-    if (ddgi.counts.x > 0 && inside && !shrunk && fits) {
-        return;
-    }
-    const vec3 margin(0.05f * largest(hi - lo) + 0.25f);
-    lo -= margin;
-    hi += margin;
-    const vec3 extent = glm::max(hi - lo, vec3(0.01f));
-    f32 spacing = std::max(std::cbrt(extent.x * extent.y * extent.z / static_cast<f32>(maxProbes)), 0.05f);
-    uvec3 counts;
-    for (;;) {
-        counts = glm::max(uvec3(glm::ceil(extent / spacing)) + 1u, uvec3(2));
-        if (counts.x * counts.y * counts.z <= maxProbes) {
-            break;
-        }
-        spacing *= 1.05f;
-    }
-    if (counts != ddgi.counts) {
-        const u32 probes = counts.x * counts.y * counts.z;
+    const uvec3 counts = glm::clamp(settings.ddgiProbeCounts, uvec3(2), uvec3(64));
+    const u32 cascadeCount = std::clamp(settings.ddgiCascades, 1u, gpu::kDdgiMaxCascades);
+    const f32 spacing = std::max(settings.ddgiSpacing, 0.05f);
+    if (counts != ddgi.counts || cascadeCount != ddgi.cascadeCount || spacing != ddgi.spacing) {
+        const u32 probes = counts.x * counts.y * counts.z * cascadeCount;
+        ddgi.tilesPerRow = static_cast<u32>(std::ceil(std::sqrt(static_cast<f32>(probes))));
+        const u32 rows = (probes + ddgi.tilesPerRow - 1) / ddgi.tilesPerRow;
+        device.destroyTexture(ddgi.irradiance);
+        device.destroyTexture(ddgi.depth);
         device.destroyBuffer(ddgi.offsets);
+        ddgi.irradiance = device.createTexture({.width = ddgi.tilesPerRow * (gpu::kDdgiIrradianceTexels + 2),
+                                                .height = rows * (gpu::kDdgiIrradianceTexels + 2),
+                                                .format = Format::RGBA16Float,
+                                                .usage = TextureUsage::Sampled | TextureUsage::Storage,
+                                                .debugName = "DDGI irradiance"});
+        ddgi.depth = device.createTexture({.width = ddgi.tilesPerRow * (gpu::kDdgiDepthTexels + 2),
+                                           .height = rows * (gpu::kDdgiDepthTexels + 2),
+                                           .format = Format::RG16Float,
+                                           .usage = TextureUsage::Sampled | TextureUsage::Storage,
+                                           .debugName = "DDGI depth moments"});
         ddgi.offsets = device.createBuffer({.size = u64(probes) * sizeof(vec4),
                                             .usage = BufferUsage::Storage | BufferUsage::TransferDst,
                                             .debugName = "DDGI probe offsets"});
-        ddgi.tilesPerRow = static_cast<u32>(std::ceil(std::sqrt(static_cast<f32>(probes))));
-        const u32 rows = (probes + ddgi.tilesPerRow - 1) / ddgi.tilesPerRow;
-        for (u32 i = 0; i < 2; ++i) {
-            device.destroyTexture(ddgi.irradiance[i]);
-            device.destroyTexture(ddgi.depth[i]);
-            ddgi.irradiance[i] = device.createTexture({.width = ddgi.tilesPerRow * (gpu::kDdgiIrradianceTexels + 2),
-                                                       .height = rows * (gpu::kDdgiIrradianceTexels + 2),
-                                                       .format = Format::RGBA16Float,
-                                                       .usage = TextureUsage::Sampled | TextureUsage::Storage,
-                                                       .debugName = "DDGI irradiance"});
-            ddgi.depth[i] = device.createTexture({.width = ddgi.tilesPerRow * (gpu::kDdgiDepthTexels + 2),
-                                                  .height = rows * (gpu::kDdgiDepthTexels + 2),
-                                                  .format = Format::RG16Float,
-                                                  .usage = TextureUsage::Sampled | TextureUsage::Storage,
-                                                  .debugName = "DDGI depth moments"});
+        ddgi.counts = counts;
+        ddgi.cascadeCount = cascadeCount;
+        ddgi.spacing = spacing;
+        ddgi.valid = false;
+    }
+    if (!ddgi.valid) {
+        for (Ddgi::Cascade& c : ddgi.cascades) {
+            c.history = false;
         }
     }
-    ddgi.counts = counts;
-    ddgi.spacing = vec3(spacing);
-    ddgi.origin = (lo + hi) * 0.5f - vec3(counts - 1u) * spacing * 0.5f; // centered on the bounds
-    ddgi.boundsMin = lo;
-    ddgi.boundsMax = hi;
-    ddgi.valid = false;
+
+    ddgi.updateCascades = 0;
+    ddgi.updateCount = 0;
+    if (ddgi.nextCoarse >= cascadeCount) {
+        ddgi.nextCoarse = 1;
+    }
+    for (u32 k = 0; k < cascadeCount; ++k) {
+        Ddgi::Cascade& c = ddgi.cascades[k];
+        const f32 s = spacing * static_cast<f32>(1u << k);
+        // Centered on the camera: the camera's cell is the middle one.
+        c.originCell = ivec3(glm::floor(camera / s)) - ivec3((counts - 1u) / 2u);
+        const bool moved = c.originCell != c.lastOrigin;
+        if (k == 0 || k == ddgi.nextCoarse || moved || !c.history) {
+            ddgi.updateCascades |= k << (8 * ddgi.updateCount);
+            ++ddgi.updateCount;
+        }
+    }
+    ddgi.nextCoarse = cascadeCount > 1 ? ddgi.nextCoarse % (cascadeCount - 1) + 1 : 1;
 }
 
 // This frame slot's Draw buffer, grown (by half again) when there are more draws than fit.
@@ -1373,7 +1381,8 @@ void Renderer::Impl::writeCapture()
             EMBER_LOG_INFO("Ray tracing: {} instances, {} proxy triangles in the scene's models", s.rtInstances, s.rtTriangles);
         }
         if (s.ddgiProbes.x > 0) {
-            EMBER_LOG_INFO("DDGI: {}x{}x{} probes, {:.2f} m apart", s.ddgiProbes.x, s.ddgiProbes.y, s.ddgiProbes.z, s.ddgiSpacing);
+            EMBER_LOG_INFO("DDGI: {} cascades of {}x{}x{} probes, from {:.2f} m apart, {} updated", s.ddgiCascades, s.ddgiProbes.x,
+                           s.ddgiProbes.y, s.ddgiProbes.z, s.ddgiSpacing, s.ddgiUpdatedProbes);
         }
         if (s.streamedModels > 0) {
             constexpr f64 kMiB = 1024.0 * 1024.0;
@@ -2049,37 +2058,20 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     RGBuffer ddgiOffsets;
     const bool ddgiOn = r.rtThisFrame && settings.ddgi && r.rtScene->instanceCount() > 0;
     if (ddgiOn) {
-        vec3 lo(std::numeric_limits<f32>::max());
-        vec3 hi(std::numeric_limits<f32>::lowest());
-        for (const RenderInstance& instance : scene.instances) {
-            const GpuModel* model = r.models.get(instance.model);
-            if (!model || !model->resident || !(model->boundsMin.x <= model->boundsMax.x)) {
-                continue;
-            }
-            for (u32 corner = 0; corner < 8; ++corner) {
-                const vec3 p((corner & 1) ? model->boundsMax.x : model->boundsMin.x,
-                             (corner & 2) ? model->boundsMax.y : model->boundsMin.y,
-                             (corner & 4) ? model->boundsMax.z : model->boundsMin.z);
-                const vec3 world = vec3(instance.transform * vec4(p, 1.0f));
-                lo = glm::min(lo, world);
-                hi = glm::max(hi, world);
-            }
-        }
-        r.fitDdgiVolume(lo, hi);
+        r.placeDdgiCascades(camera.position);
         Impl::Ddgi& d = r.ddgi;
-        const u32 probes = d.counts.x * d.counts.y * d.counts.z;
+        const u32 perCascade = d.counts.x * d.counts.y * d.counts.z;
+        const u32 probes = perCascade * d.updateCount; // updated this frame
         const u32 rays = std::clamp(settings.ddgiRaysPerProbe, 32u, gpu::kDdgiMaxRays);
-        const RGTexture irradiancePrev = graph.importTexture("DDGI irradiance (last frame)", d.irradiance[1 - d.index]);
-        const RGTexture depthPrev = graph.importTexture("DDGI depth (last frame)", d.depth[1 - d.index]);
-        ddgiIrradiance = graph.importTexture("DDGI irradiance", d.irradiance[d.index]);
-        ddgiDepth = graph.importTexture("DDGI depth", d.depth[d.index]);
+        ddgiIrradiance = graph.importTexture("DDGI irradiance", d.irradiance);
+        ddgiDepth = graph.importTexture("DDGI depth", d.depth);
         const RGTexture rayResults = graph.createTexture("DDGI rays", {.width = rays, .height = probes, .format = Format::RGBA32Float});
         ddgiOffsets = graph.importBuffer("DDGI probe offsets", d.offsets);
-        // Offsets start at the grid (a refit, or relocation switched off).
+        // Offsets start at the grid (new atlases, or relocation switched off).
         if (!d.valid || !settings.ddgiRelocation) {
             graph.addPass("DDGI offsets reset", RGQueue::Graphics,
                           [&](RGBuilder& b) { b.write(ddgiOffsets, ResourceState::TransferDst); },
-                          [offsets = ddgiOffsets, bytes = u64(probes) * sizeof(vec4)](RGContext& ctx) {
+                          [offsets = ddgiOffsets, bytes = u64(perCascade) * d.cascadeCount * sizeof(vec4)](RGContext& ctx) {
                               ctx.cmd.fillBuffer(ctx.buffer(offsets), 0, bytes, 0);
                           });
         }
@@ -2090,6 +2082,8 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         base.probeCount = probes;
         base.hysteresis = std::clamp(settings.ddgiHysteresis, 0.0f, 0.999f);
         base.flags = d.valid ? gpu::kDdgiHistory : 0u;
+        base.updateCascades = d.updateCascades;
+        base.updateCount = d.updateCount;
         // A new random rotation of the ray spiral each frame (uniform, Shoemake), so over time the
         // probes see every direction.
         auto hash = [](u32 x) {
@@ -2114,17 +2108,17 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
                       [&](RGBuilder& b) {
                           b.read(rtStructure);
                           b.read(ddgiOffsets);
-                          b.read(irradiancePrev);
-                          b.read(depthPrev);
+                          b.read(ddgiIrradiance); // last values, for the bounce at hits
+                          b.read(ddgiDepth);
                           b.read(environment);
                           b.read(irradiance);
                           b.write(rayResults);
                       },
-                      [rp, base, rayResults, irradiancePrev, depthPrev, rays, probes](RGContext& ctx) {
+                      [rp, base, rayResults, irradianceAtlas = ddgiIrradiance, depthAtlas = ddgiDepth, rays, probes](RGContext& ctx) {
                           gpu::DdgiPush push = base;
                           push.rays = ctx.storageIndex(rayResults);
-                          push.irradiance = ctx.sampledIndex(irradiancePrev);
-                          push.depth = ctx.sampledIndex(depthPrev);
+                          push.irradiance = ctx.sampledIndex(irradianceAtlas);
+                          push.depth = ctx.sampledIndex(depthAtlas);
                           ctx.cmd.bindPipeline(rp->pipelines.ddgiTrace);
                           ctx.cmd.pushConstants(push);
                           ctx.cmd.dispatch((rays + 31) / 32, probes);
@@ -2146,13 +2140,11 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         graph.addPass("DDGI irradiance", RGQueue::Graphics,
                       [&](RGBuilder& b) {
                           b.read(rayResults);
-                          b.read(irradiancePrev);
-                          b.write(ddgiIrradiance);
+                          b.write(ddgiIrradiance); // in place: each texel blends into its own last value
                       },
-                      [rp, base, rayResults, irradiancePrev, target = ddgiIrradiance, probes](RGContext& ctx) {
+                      [rp, base, rayResults, target = ddgiIrradiance, probes](RGContext& ctx) {
                           gpu::DdgiPush push = base;
                           push.rays = ctx.sampledIndex(rayResults);
-                          push.irradiance = ctx.sampledIndex(irradiancePrev);
                           push.target = ctx.storageIndex(target);
                           ctx.cmd.bindPipeline(rp->pipelines.ddgiIrradiance);
                           ctx.cmd.pushConstants(push);
@@ -2161,20 +2153,20 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
         graph.addPass("DDGI depth", RGQueue::Graphics,
                       [&](RGBuilder& b) {
                           b.read(rayResults);
-                          b.read(depthPrev);
                           b.write(ddgiDepth);
                       },
-                      [rp, base, rayResults, depthPrev, target = ddgiDepth, probes](RGContext& ctx) {
+                      [rp, base, rayResults, target = ddgiDepth, probes](RGContext& ctx) {
                           gpu::DdgiPush push = base;
                           push.rays = ctx.sampledIndex(rayResults);
-                          push.depth = ctx.sampledIndex(depthPrev);
                           push.target = ctx.storageIndex(target);
                           ctx.cmd.bindPipeline(rp->pipelines.ddgiDepth);
                           ctx.cmd.pushConstants(push);
                           ctx.cmd.dispatch(probes);
                       });
         r.stats.ddgiProbes = d.counts;
-        r.stats.ddgiSpacing = d.spacing.x;
+        r.stats.ddgiSpacing = d.spacing;
+        r.stats.ddgiCascades = d.cascadeCount;
+        r.stats.ddgiUpdatedProbes = probes;
     }
     auto readDdgi = [&](RGBuilder& b) {
         if (ddgiIrradiance.isValid()) {
@@ -3097,20 +3089,24 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     frame.giTexture = gi.isValid() ? device.bindlessIndex(graph.texture(gi)) : gpu::kNoTexture;
     frame.rtInstances = r.rtThisFrame ? r.rtScene->instancesAddress() : 0;
     frame.scene = r.rtThisFrame ? r.rtScene->sceneIndex() : gpu::kNoTexture;
-    frame.ddgiIrradiance = ddgiOn ? device.bindlessIndex(r.ddgi.irradiance[r.ddgi.index]) : gpu::kNoTexture;
-    frame.ddgiDepth = ddgiOn ? device.bindlessIndex(r.ddgi.depth[r.ddgi.index]) : gpu::kNoTexture;
-    frame.ddgiOrigin = r.ddgi.origin;
-    frame.ddgiSpacing = r.ddgi.spacing;
-    frame.ddgiCounts = r.ddgi.counts;
+    frame.ddgiIrradiance = ddgiOn ? device.bindlessIndex(r.ddgi.irradiance) : gpu::kNoTexture;
+    frame.ddgiDepth = ddgiOn ? device.bindlessIndex(r.ddgi.depth) : gpu::kNoTexture;
     frame.ddgiTilesPerRow = r.ddgi.tilesPerRow;
-    frame.ddgiNormalBias = 0.05f * r.ddgi.spacing.x;
-    frame.ddgiViewBias = 0.2f * r.ddgi.spacing.x;
-    frame.ddgiMaxDistance = 1.5f * glm::length(r.ddgi.spacing);
+    frame.ddgiCascadeCount = r.ddgi.cascadeCount;
+    frame.ddgiCounts = r.ddgi.counts;
+    frame.ddgiProbesPerCascade = r.ddgi.counts.x * r.ddgi.counts.y * r.ddgi.counts.z;
     frame.ddgiProbeOffsets = ddgiOn ? device.deviceAddress(r.ddgi.offsets) : 0;
-    frame.ddgiMinFrontDistance = 0.3f * r.ddgi.spacing.x;
-    // The atlases just written become next frame's history.
+    for (u32 k = 0; k < r.ddgi.cascadeCount; ++k) {
+        const Impl::Ddgi::Cascade& c = r.ddgi.cascades[k];
+        frame.ddgiCascades[k] = {c.originCell, r.ddgi.spacing * static_cast<f32>(1u << k), c.lastOrigin, c.history ? 1u : 0u};
+    }
+    // The cascades updated this frame now hold their current cells.
     if (ddgiOn) {
-        r.ddgi.index = 1 - r.ddgi.index;
+        for (u32 i = 0; i < r.ddgi.updateCount; ++i) {
+            Impl::Ddgi::Cascade& c = r.ddgi.cascades[(r.ddgi.updateCascades >> (8 * i)) & 0xff];
+            c.lastOrigin = c.originCell;
+            c.history = true;
+        }
     }
     r.ddgi.valid = ddgiOn;
     frame.lights = device.deviceAddress(r.lightBuffers[slot]);

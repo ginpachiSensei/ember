@@ -493,8 +493,8 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
             ImGui::TextDisabled("Cluster list: room for %u", stats.clusterCapacity);
         }
         if (stats.ddgiProbes.x > 0) {
-            ImGui::Text("DDGI: %ux%ux%u probes, %.2f m apart", stats.ddgiProbes.x, stats.ddgiProbes.y, stats.ddgiProbes.z,
-                        stats.ddgiSpacing);
+            ImGui::Text("DDGI: %u cascades of %ux%ux%u probes, from %.2f m apart (%u updated)", stats.ddgiCascades,
+                        stats.ddgiProbes.x, stats.ddgiProbes.y, stats.ddgiProbes.z, stats.ddgiSpacing, stats.ddgiUpdatedProbes);
         }
         if (stats.streamedModels > 0) {
             constexpr f32 kMiB = 1024.0f * 1024.0f;
@@ -552,6 +552,11 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         if (settings.ddgi) {
             ImGui::SliderFloat("DDGI hysteresis", &settings.ddgiHysteresis, 0.5f, 0.995f, "%.3f");
             ImGui::Checkbox("DDGI probe relocation", &settings.ddgiRelocation);
+            int cascades = static_cast<int>(settings.ddgiCascades);
+            if (ImGui::SliderInt("DDGI cascades", &cascades, 1, 4)) {
+                settings.ddgiCascades = static_cast<u32>(cascades);
+            }
+            ImGui::SliderFloat("DDGI spacing (m)", &settings.ddgiSpacing, 0.1f, 2.0f, "%.2f");
             int rays = static_cast<int>(settings.ddgiRaysPerProbe);
             if (ImGui::SliderInt("DDGI rays per probe", &rays, 32, 256)) {
                 settings.ddgiRaysPerProbe = static_cast<u32>(rays);

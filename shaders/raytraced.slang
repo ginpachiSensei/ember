@@ -19,16 +19,17 @@ struct RayTracedPush {
 
 static const uint DEBUG_VIEW_DDGI_PROBES = 17;
 
-// The nearest probe sphere along the ray before tMax (brute force: it's a debug view).
+// The nearest probe sphere along the ray before tMax (brute force: it's a debug view). Only the finest
+// cascade: the coarser ones overlap it and would hide it.
 bool probeHit(FrameData frame, float3 origin, float3 direction, inout float tMax, out uint probe, out float3 normal)
 {
-    float radius = 0.08 * min(frame.ddgiSpacing.x, min(frame.ddgiSpacing.y, frame.ddgiSpacing.z));
-    uint count = frame.ddgiCounts.x * frame.ddgiCounts.y * frame.ddgiCounts.z;
+    uint count = frame.ddgiProbesPerCascade;
     bool found = false;
     probe = 0;
     normal = 0.0;
     for (uint i = 0; i < count; ++i) {
-        float3 center = ddgiProbePosition(frame, ddgiProbeCoord(frame, i));
+        float radius = 0.08 * ddgiProbeSpacing(frame, i);
+        float3 center = ddgiProbePosition(frame, i);
         float3 oc = origin - center;
         float b = dot(oc, direction);
         float c = dot(oc, oc) - radius * radius;

@@ -1,4 +1,6 @@
-// DDGI probe update (core/Ddgi.slang has the layout and the sampling), every frame:
+// DDGI probe update (core/Ddgi.slang has the layout and the sampling). Each frame updates some
+// cascades (DdgiPush::updateCascades): the finest every frame, the others in turn, and any that
+// moved. Dispatch rows are the probes of those cascades, in order.
 //
 //   csTrace             one thread per ray: rayCount rays per probe in a spherical Fibonacci
 //                       spiral, randomly rotated each frame. A hit is shaded with the sun (and a
@@ -8,9 +10,10 @@
 //                       inside something).
 //   csUpdateIrradiance  one group per probe: each texel of its octahedral map (border included,
 //                       as a copy of the interior texel it mirrors) averages the rays around its
-//                       direction, cosine weighted, and blends that into last frame's value.
+//                       direction, cosine weighted, and blends that into its last value (in place:
+//                       each thread reads and writes only its own texel).
 //   csRelocate          one thread per probe, after the trace: moves the probe (an offset from its
-//                       grid position, at most 45% of a cell) out of geometry it is inside, and
+//                       grid position, at most 45% of a cell; finest cascade only) out of geometry it is inside, and
 //                       away from surfaces it is too close to; otherwise back towards the grid.
 //   csUpdateDepth       the same for the distance moments, with a much sharper lobe.
 
@@ -20,20 +23,20 @@
 struct DdgiPush {
     FrameData* frame;
     uint rays;       // trace: storage; update: sampled
-    uint irradiance; // sampled: last frame's irradiance atlas
-    uint depth;      // sampled: last frame's depth atlas
-    uint target;     // storage: the atlas being updated
+    uint irradiance; // trace: sampled irradiance atlas (last values)
+    uint depth;      // trace: sampled depth atlas
+    uint target;     // update: storage, the atlas being updated in place
     uint rayCount;
-    uint probeCount;
+    uint probeCount; // rows: updateCount whole cascades
     float hysteresis;
     uint flags;      // DDGI_*
-    uint pad0;
-    uint pad1;
+    uint updateCascades; // 8 bits per updated cascade
+    uint updateCount;
     float4 rotation[3]; // rows
 };
 [[vk::push_constant]] DdgiPush pc;
 
-static const uint DDGI_HISTORY = 1;
+static const uint DDGI_HISTORY = 1; // the atlases hold data (per probe, see probeHistory)
 static const float DDGI_BACKFACE_SCALE = 0.2; // back face hits store -distance * this
 static const uint DDGI_MAX_RAYS = 256;
 
@@ -48,17 +51,33 @@ float3 rayDirection(uint i)
     return float3(dot(pc.rotation[0].xyz, d), dot(pc.rotation[1].xyz, d), dot(pc.rotation[2].xyz, d));
 }
 
+// Dispatch row -> global probe index.
+uint rowProbe(FrameData frame, uint row)
+{
+    uint cascade = (pc.updateCascades >> (8 * (row / frame.ddgiProbesPerCascade))) & 0xff;
+    return cascade * frame.ddgiProbesPerCascade + row % frame.ddgiProbesPerCascade;
+}
+
+// Keeps its old values: the atlas has data and the probe's slot still holds the same world cell.
+bool probeHistory(FrameData frame, uint probe)
+{
+    return (pc.flags & DDGI_HISTORY) != 0 && ddgiProbeHistory(frame, probe);
+}
+
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void csTrace(uint3 id : SV_DispatchThreadID)
 {
     uint ray = id.x;
-    uint probe = id.y;
-    if (ray >= pc.rayCount || probe >= pc.probeCount) {
+    uint row = id.y;
+    if (ray >= pc.rayCount || row >= pc.probeCount) {
         return;
     }
     FrameData frame = *pc.frame;
-    float3 origin = ddgiProbePosition(frame, ddgiProbeCoord(frame, probe));
+    uint probe = rowProbe(frame, row);
+    // A probe that just entered its grid starts at the grid position (relocation runs after this).
+    float3 origin = probeHistory(frame, probe) ? ddgiProbePosition(frame, probe)
+                                               : float3(ddgiProbeCell(frame, probe)) * ddgiProbeSpacing(frame, probe);
     float3 direction = rayDirection(ray);
 
     float4 result;
@@ -87,11 +106,9 @@ void csTrace(uint3 id : SV_DispatchThreadID)
             result = float4(radiance, hit.t);
         }
     }
-    gStorage[NonUniformResourceIndex(pc.rays)][uint2(ray, probe)] = result;
+    gStorage[NonUniformResourceIndex(pc.rays)][uint2(ray, row)] = result;
 }
 
-// The probe's rays, shared by the group: direction and hit distance together (what both updates
-// test first), radiance apart.
 // Relocation (RTXGI's rules, Majercik et al. 2021): from this frame's rays, each probe moves
 //   - out of geometry it is inside (over a quarter of its rays hit back faces): through the
 //     closest back face, a little past it;
@@ -99,19 +116,29 @@ void csTrace(uint3 id : SV_DispatchThreadID)
 //     points away from the closest one;
 //   - otherwise back towards its grid position, as far as the clearance allows.
 // A move that would take it further than 45% of a cell from the grid (an ellipsoid) is dropped.
-// Offsets start at zero when the grid is (re)fitted.
+// A probe that just entered its grid starts from zero.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csRelocate(uint3 id : SV_DispatchThreadID)
 {
-    uint probe = id.x;
-    if (probe >= pc.probeCount) {
+    uint row = id.x;
+    if (row >= pc.probeCount) {
         return;
     }
     FrameData frame = *pc.frame;
-    Texture2D<float4> rays = gTextures[NonUniformResourceIndex(pc.rays)];
+    uint probe = rowProbe(frame, row);
     float4* offsets = frame.ddgiProbeOffsets;
-    float3 offset = offsets[probe].xyz;
+    // Only the finest cascade moves. A coarse cell's 45% is more than a wall is thick: a probe
+    // inside one would be pushed out the far side (outdoors, say) and leak its light back in along
+    // the wall's base. Coarse cascades shade what is far away; their probes inside geometry are
+    // simply switched off (classification, in the irradiance update).
+    if (ddgiProbeCascade(frame, probe) > 0) {
+        offsets[probe] = float4(0.0);
+        return;
+    }
+    float spacing = ddgiProbeSpacing(frame, probe);
+    Texture2D<float4> rays = gTextures[NonUniformResourceIndex(pc.rays)];
+    float3 offset = probeHistory(frame, probe) ? offsets[probe].xyz : float3(0.0);
 
     uint backFaces = 0;
     float closestBack = 1e27;
@@ -121,7 +148,7 @@ void csRelocate(uint3 id : SV_DispatchThreadID)
     float farthestFront = 0.0;
     uint farthestFrontRay = 0;
     for (uint i = 0; i < pc.rayCount; ++i) {
-        float d = rays.Load(int3(i, probe, 0)).a;
+        float d = rays.Load(int3(i, row, 0)).a;
         if (d < 0.0) {
             ++backFaces;
             float distance = -d / DDGI_BACKFACE_SCALE;
@@ -142,7 +169,7 @@ void csRelocate(uint3 id : SV_DispatchThreadID)
     }
 
     float3 moved = offset;
-    float minFront = frame.ddgiMinFrontDistance;
+    float minFront = DDGI_MIN_FRONT_DISTANCE * spacing;
     if (backFaces * 4 > pc.rayCount) {
         moved = offset + rayDirection(closestBackRay) * (closestBack + minFront * 0.5);
     } else if (closestFront < minFront) {
@@ -157,7 +184,7 @@ void csRelocate(uint3 id : SV_DispatchThreadID)
             moved = offset - normalize(offset) * back;
         }
     }
-    float3 normalized = moved / frame.ddgiSpacing;
+    float3 normalized = moved / spacing;
     if (dot(normalized, normalized) < 0.45 * 0.45) {
         offset = moved;
     }
@@ -167,11 +194,13 @@ void csRelocate(uint3 id : SV_DispatchThreadID)
 groupshared float4 sDirectionDistance[DDGI_MAX_RAYS];
 groupshared float3 sRadiance[DDGI_MAX_RAYS];
 
-void loadRays(uint probe, uint thread, uint threads)
+// The probe's rays, shared by the group: direction and hit distance together (what both updates
+// test first), radiance apart.
+void loadRays(uint row, uint thread, uint threads)
 {
     Texture2D<float4> rays = gTextures[NonUniformResourceIndex(pc.rays)];
     for (uint i = thread; i < pc.rayCount; i += threads) {
-        float4 ray = rays.Load(int3(i, probe, 0));
+        float4 ray = rays.Load(int3(i, row, 0));
         sDirectionDistance[i] = float4(rayDirection(i), ray.a);
         sRadiance[i] = ray.rgb;
     }
@@ -208,8 +237,8 @@ uint2 tileCorner(FrameData frame, uint probe, uint texels)
 void csUpdateIrradiance(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     FrameData frame = *pc.frame;
-    uint probe = group.x;
-    loadRays(probe, index, 100);
+    uint probe = rowProbe(frame, group.x);
+    loadRays(group.x, index, 100);
     float3 dir = texelDirection(local.xy, DDGI_IRRADIANCE_TEXELS);
 
     float3 sum = 0.0;
@@ -232,11 +261,11 @@ void csUpdateIrradiance(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID
     float active = backFaces * 4 < pc.rayCount ? 1.0 : 0.0;
 
     uint2 texel = tileCorner(frame, probe, DDGI_IRRADIANCE_TEXELS) + local.xy;
-    if ((pc.flags & DDGI_HISTORY) != 0) {
-        float3 previous = gTextures[NonUniformResourceIndex(pc.irradiance)].Load(int3(texel, 0)).rgb;
-        irradiance = lerp(irradiance, previous, pc.hysteresis);
+    RWTexture2D<float4> atlas = gStorage[NonUniformResourceIndex(pc.target)];
+    if (probeHistory(frame, probe)) {
+        irradiance = lerp(irradiance, atlas[texel].rgb, pc.hysteresis);
     }
-    gStorage[NonUniformResourceIndex(pc.target)][texel] = float4(irradiance, active);
+    atlas[texel] = float4(irradiance, active);
 }
 
 [shader("compute")]
@@ -244,8 +273,9 @@ void csUpdateIrradiance(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID
 void csUpdateDepth(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
 {
     FrameData frame = *pc.frame;
-    uint probe = group.x;
-    loadRays(probe, index, 324);
+    uint probe = rowProbe(frame, group.x);
+    loadRays(group.x, index, 324);
+    float maxDistance = DDGI_MAX_DISTANCE * ddgiProbeSpacing(frame, probe);
     float3 dir = texelDirection(local.xy, DDGI_DEPTH_TEXELS);
 
     float2 sum = 0.0;
@@ -257,16 +287,16 @@ void csUpdateDepth(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uin
             continue; // weight < 1e-3: not worth the pow (rays far from this texel's direction)
         }
         float weight = pow(cosine, 50.0);
-        float distance = min(abs(ray.w), frame.ddgiMaxDistance);
+        float distance = min(abs(ray.w), maxDistance);
         sum += float2(distance, distance * distance) * weight;
         weightSum += weight;
     }
-    float2 moments = weightSum > 1e-6 ? sum / weightSum : float2(frame.ddgiMaxDistance, frame.ddgiMaxDistance * frame.ddgiMaxDistance);
+    float2 moments = weightSum > 1e-6 ? sum / weightSum : float2(maxDistance, maxDistance * maxDistance);
 
     uint2 texel = tileCorner(frame, probe, DDGI_DEPTH_TEXELS) + local.xy;
-    if ((pc.flags & DDGI_HISTORY) != 0) {
-        float2 previous = gTextures[NonUniformResourceIndex(pc.depth)].Load(int3(texel, 0)).rg;
-        moments = lerp(moments, previous, pc.hysteresis);
+    RWTexture2D<float4> atlas = gStorage[NonUniformResourceIndex(pc.target)];
+    if (probeHistory(frame, probe)) {
+        moments = lerp(moments, atlas[texel].rg, pc.hysteresis);
     }
-    gStorage[NonUniformResourceIndex(pc.target)][texel] = float4(moments, 0.0, 1.0);
+    atlas[texel] = float4(moments, 0.0, 1.0);
 }

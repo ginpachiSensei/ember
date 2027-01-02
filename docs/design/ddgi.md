@@ -1,6 +1,6 @@
 # DDGI: ray-traced irradiance probes
 
-Status: done (branch `ddgi`). Code:
+Status: done (branches `ddgi`, `ddgi-relocation`, `ddgi-cascades`). Code:
 - engine/rhi/src/vulkan/VulkanRayTracing.cpp: acceleration structures and their builds
 - `asset::buildRayTracingProxy` in engine/asset/src/Meshlets.cpp
 - engine/render/src/RayTracing.h/.cpp: the ray tracing scene
@@ -42,16 +42,31 @@ shader binding table.
 - Instances never cull back faces. The side a ray hits is worked out from the triangle's winding
   (`RtSurface::backFace`), because DDGI needs to know when a probe sits inside geometry.
 
-## Probe grid
+## Probe cascades
 
-**Placement.** The grid is fitted to the bounds of the scene's instances.
-- Cells are cubic. The spacing grows until the grid has at most `ddgiMaxProbes` (4096) probes.
-- There is a small margin around the bounds.
-- It's only refitted when the scene leaves the grid, or shrinks to well inside it. A moving object
-  doesn't throw the probes away every frame. A refit starts over.
-- The default scene gets 24x6x27 probes 2 m apart; `--room` gets 18x11x18 probes 0.59 m apart.
+**Placement.** The probes follow the camera in `ddgiCascades` (4) nested grids.
+- Every cascade has the same counts, `ddgiProbeCounts` (16x8x16, 2048 probes).
+- The spacing doubles from one cascade to the next, starting at `ddgiSpacing` (0.35 m). So the
+  cascades reach ±2.8, 5.6, 11.2 and 22.4 m sideways and half that up and down.
+- Each grid is centered on the camera's cell and snapped to whole cells, so it only moves in steps
+  of one cell.
+- **Toroidal storage:** world cell `w` of a cascade lives in slot `w mod counts`. When the grid
+  scrolls, only the probes of the cells that entered it are new: their slots held the cells that
+  left. Each cascade keeps the origin it had at its last update (`prevOriginCell`). A probe whose
+  slot held the same cell then keeps its history; a new one starts from scratch (no blending, no
+  relocation offset).
 
-Each frame has three passes:
+**Update schedule.** Each frame updates whole cascades:
+- cascade 0, every frame;
+- one coarse cascade, in turn (so each coarse one every 3 frames);
+- any cascade that scrolled, or has no history yet, at once (its new slots would be wrong
+  otherwise).
+
+A still camera updates 4096 probes a frame. The first frame, or a settings change, updates all
+of them. The dispatches have one row per updated probe, and `DdgiPush::updateCascades` says which
+cascade each block of rows belongs to.
+
+Each frame has four passes over the updated cascades:
 
 1. **Trace** (`csTrace`): `ddgiRaysPerProbe` (128) rays per probe, in a spherical Fibonacci spiral
    that gets a new random rotation every frame.
@@ -76,19 +91,31 @@ Each frame has three passes:
      farthest hit, if that points away from the closest one, one step per frame.
    - **Otherwise:** back towards the grid, as far as the clearance allows.
 
-   Offsets start at zero when the grid is refitted. Tracing and sampling use the moved positions;
-   the cell a point falls in is still picked on the grid.
+   Only cascade 0 relocates; the others keep their probes on the grid. A coarse cell's 45% is more
+   than a wall is thick, and a probe inside one was pushed out the far side: a sunlit probe
+   outdoors then leaked a bright band along the base of the room's walls. Coarse cascades shade
+   far surfaces, and classification already switches off their probes inside geometry.
+
+   A probe's offset starts at zero when it enters its grid. Tracing and sampling use the moved
+   positions; the cell a point falls in is still picked on the grid.
 4. **Depth** (`csUpdateDepth`): the same over a 16x16 map, storing the mean and mean square of the
    hit distance.
    - The lobe is much sharper: cos^50.
-   - Distances are clamped to 1.5 probe diagonals.
+   - Distances are clamped to 1.5 probe diagonals (per cascade).
 
-The atlases are persistent and ping-ponged: RGBA16F irradiance and RG16F depth moments. Shading
-reads this frame's atlases; the trace reads last frame's.
+One pair of persistent atlases holds every cascade: RGBA16F irradiance and RG16F depth moments,
+probe `k * probesPerCascade + slot`. The updates blend in place: each texel reads only its own old
+value. So the trace reads the atlases before the updates and the shading reads them after, with no
+ping-pong copy.
 
 ## Sampling
 
-`ddgiIrradiance(frame, P, N, V)` blends the 8 probes of the cell around P.
+`ddgiIrradiance(frame, P, N, V)` picks the finest cascade that contains P.
+- Its weight is P's distance to the cascade's edge, in cells, clamped to 1. The rest of the weight
+  goes to the next cascade out, so cascades blend over one cell with no seam.
+- Past the last cascade it fades to the irradiance map.
+
+Within a cascade it blends the 8 probes of the cell around P.
 - P is first pushed off the surface along the normal (5% of the spacing) and towards the viewer
   (20%).
 - **Trilinear** by position.
@@ -98,7 +125,6 @@ reads this frame's atlases; the trace reads last frame's.
   walls.
 - Tiny weights are crushed.
 - Inactive probes (inside geometry) are skipped.
-- Outside the grid, the result fades to the irradiance map over one spacing.
 
 The output is in the same units as the irradiance map times `iblIntensity`, and in the same units
 as SSGI's output. It's used in three places:
@@ -119,10 +145,10 @@ SSAO still multiplies it, as short-range occlusion.
   - SSGI on top adds contact detail.
 - **Default scene** (open sky): the change is subtle. The sunlit floor lifts the undersides of
   objects, and the red spheres tint the floor.
-- **Sync validation:** the 7-config capture suite, plus room captures, are clean (300 frames):
-  orbiting camera, `--no-taa`, `--no-mesh-shaders`, view 16, and `--hdr`.
-- **Cost:** in Release at 1600x900 on an RTX 4060 (`--gpu-times`), with ~3.6k-3.9k probes and 128
-  rays each:
+- **Sync validation:** the 7-config capture suite, plus room captures, are clean (300-400
+  frames): orbiting camera (scrolling cascades), views 16 and 17, one cascade, and no relocation.
+- **Cost (single grid, before cascades):** in Release at 1600x900 on an RTX 4060 (`--gpu-times`),
+  with ~3.6k-3.9k probes and 128 rays each:
 
   | Pass | Time |
   | --- | --- |
@@ -136,43 +162,59 @@ SSAO still multiplies it, as short-range occlusion.
     Skipping rays outside the cos^50 lobe and packing the shared ray data didn't change it much.
   - Shading samples DDGI only where SSGI has nothing, so the resolve cost is within noise.
     Transparent surfaces pay about 0.08 ms.
+- **Cost with cascades** (`--room`, 4096 probes updated a frame, `--no-async-compute` so passes
+  don't overlap):
+
+  | Pass | Single grid (3564 probes) | Cascades (4096 probes) |
+  | --- | --- | --- |
+  | Trace | 0.26 ms | 0.48 ms |
+  | Irradiance | 0.14 ms | 0.20 ms |
+  | Depth | 0.34 ms | 0.49 ms |
+  | SSGI trace | 0.24 ms | 0.27 ms |
+  | Material resolve | 1.06 ms | 0.86 ms |
+
+  The trace costs more per probe: coarse probes' rays travel farther. The cascade loop in
+  sampling costs little.
 
 ## Limits
 
 - **Streaks on faces that cut through the grid.** In the room, view 16 shows faint, jagged
-  vertical bands on the two boxes' side faces (rotated 15-20 degrees to the grid). Relocation
-  doesn't remove them. Measured as horizontal-gradient energy on each face:
+  vertical bands on the two boxes' side faces (rotated 15-20 degrees to the grid). Measured as
+  horizontal-gradient energy on each face:
 
-  | Change | Result |
-  | --- | --- |
-  | Relocation on | no change |
-  | 256 rays, hysteresis 0.995 | ~30% less (part of it is noise) |
-  | RG32F depth moments | no change |
-  | Larger normal bias | worse (faceted patterns) |
-  | 8x the probes (0.28 m) | small box halved; tall box's band breaks into blobs along a probe column |
+  | Change | Tall box | Small box |
+  | --- | --- | --- |
+  | Single grid, 0.59 m, no relocation | 0.77 | 0.56 |
+  | Single grid, relocation | 0.76 | 0.65 |
+  | 256 rays, hysteresis 0.995 | 0.52 | 0.45-0.51 |
+  | RG32F depth moments | no change | no change |
+  | Larger normal bias | worse (faceted) | worse |
+  | 8x the probes (0.28 m) | 0.83 (blobs along a probe column) | 0.33 |
+  | **Cascades, 0.35 m** | **0.45-0.52** | **0.64-0.67** |
 
   They follow the grid: where a face crosses a cell plane, the 8 probes around a point change, and
   probes just in front of the face are weighted by a grazing-angle visibility test. It's a known
-  DDGI limit at this density. In the lit image SSGI covers these surfaces, so they aren't visible
-  there. Options: a denser grid near the camera (cascades), or RTXGI-style "probe variability" to
-  skip probes that disagree.
-- **One grid.** It stretches over the whole scene, so large scenes get coarse probes. Camera-
-  following cascades (scrolling grids) would fix that.
+  DDGI limit at this density. The cascades' finer near probes cut the tall box's bands by a third.
+  In the lit image SSGI covers these surfaces, so they aren't visible there. Next option:
+  RTXGI-style "probe variability" to skip probes that disagree.
+- **Vertical reach.** Cascade 0 is 8 probes tall: ±1.4 m around the camera. At standing height the
+  floor falls in cascade 1 (0.7 m). More vertical probes would cost update time linearly.
 - **Lighting at ray hits.** Only the sun is shaded; local point and spot lights aren't.
 - **Probes don't know about transparent surfaces.** Glass is left out of the scene, and skinned
   meshes are too (a static proxy of the bind pose would be wrong).
-- **Update rate.** Every probe updates every frame. Spreading the updates over several frames would
-  cut the cost for large grids.
+- **Update rate.** Coarse cascades update every third frame, so far lighting changes reach them
+  a little later. A cascade that scrolls updates whole, even though only one slab is new.
 
 ## Flags and views
 
-- **Flags:** `--no-ddgi`, `--no-ddgi-relocation`, `--ddgi-rays <n>`, `--ddgi-max-probes <n>`,
-  `--ddgi-hysteresis <h>`. Settings: `ddgi`, `ddgiRaysPerProbe`, `ddgiMaxProbes`,
-  `ddgiHysteresis`, `ddgiRelocation`.
-  The editor has a DDGI checkbox and sliders, and shows the grid size in the stats.
+- **Flags:** `--no-ddgi`, `--no-ddgi-relocation`, `--ddgi-rays <n>`, `--ddgi-cascades <n>`,
+  `--ddgi-spacing <m>`, `--ddgi-hysteresis <h>`. Settings: `ddgi`, `ddgiRaysPerProbe`,
+  `ddgiCascades`, `ddgiSpacing`, `ddgiProbeCounts`, `ddgiHysteresis`, `ddgiRelocation`.
+  The editor has a DDGI checkbox and sliders, and shows the cascades and probes updated in the
+  stats.
 - **Views:** view 15 ("GI") shows the diffuse irradiance. View 16 ("Ray traced") shows primary rays
   against the ray tracing scene, lit by the sun, DDGI and emission: exactly what GI rays see. View
-  17 ("DDGI probes") adds every probe as a sphere showing its irradiance map, at its relocated
+  17 ("DDGI probes") adds cascade 0's probes as spheres showing its irradiance map, at its relocated
   position: blue if relocation moved it, red if it's inactive (inside geometry; hidden by the
   surface it's in).
 - **Test scene:** sandbox `--room` builds the room scene.

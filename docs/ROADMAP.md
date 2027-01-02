@@ -62,7 +62,7 @@ without them glass, foliage edges and characters can't render correctly.
 
 ## Phase 7: Dynamic global illumination (Lumen core)
 - [x] Screen-space GI ([design](design/ssgi.md))
-- [x] DDGI (ray-traced probe grid) ([design](design/ddgi.md))
+- [x] DDGI (ray-traced probes: relocation, camera-following cascades) ([design](design/ddgi.md))
 - [ ] Global SDF + surface cache, hybrid screen/SDF/HW-RT tracing
 
 ## Phase 8: Virtual shadow maps + temporal upscaling

@@ -65,6 +65,16 @@ struct RtInstance {
     Material* materials;
 };
 
+// One DDGI cascade (core/Ddgi.slang): probes around the camera, snapped to whole cells, stored
+// wrapped around (world cell w in slot w mod counts).
+static const uint DDGI_MAX_CASCADES = 4;
+struct DdgiCascade {
+    int3 originCell;     // the grid's lowest world cell (cells of `spacing` meters)
+    float spacing;
+    int3 prevOriginCell; // originCell when the cascade was last updated
+    uint history;        // 1: its probes have history
+};
+
 struct FrameData {
     float4x4 view;
     float4x4 proj;               // with the TAA jitter
@@ -134,20 +144,17 @@ struct FrameData {
     uint scene;              // the TLAS in gScenes; NO_TEXTURE: no ray tracing
     uint pad3;
 
-    // DDGI probe grid (ddgi.slang, core/Ddgi.slang)
-    float3 ddgiOrigin;     // world position of probe (0, 0, 0)
-    uint ddgiIrradiance;   // sampled: this frame's irradiance atlas; NO_TEXTURE: no DDGI
-    float3 ddgiSpacing;    // between probes, per axis
-    uint ddgiDepth;        // sampled: this frame's depth moments atlas
-    uint3 ddgiCounts;      // probes per axis
-    uint ddgiTilesPerRow;  // atlas layout: probe i is tile (i % tilesPerRow, i / tilesPerRow)
-    float ddgiNormalBias;  // sample offsets, meters
-    float ddgiViewBias;
-    float ddgiMaxDistance; // depth moments are clamped to this
+    // DDGI (ddgi.slang, core/Ddgi.slang): camera-following probe cascades
+    uint ddgiIrradiance;       // sampled: the irradiance atlas; NO_TEXTURE: no DDGI
+    uint ddgiDepth;            // sampled: the depth moments atlas
+    uint ddgiTilesPerRow;      // atlas layout: probe i is tile (i % tilesPerRow, i / tilesPerRow)
+    uint ddgiCascadeCount;
+    uint3 ddgiCounts;          // probes per axis, the same in every cascade
+    uint ddgiProbesPerCascade; // cascade k's probes are [k * this, (k + 1) * this)
+    float4* ddgiProbeOffsets;  // per probe: where relocation moved it from its grid position (xyz)
     uint pad4;
-    float4* ddgiProbeOffsets;   // per probe: where relocation moved it from its grid position (xyz)
-    float ddgiMinFrontDistance; // relocation keeps probes at least this far from surfaces
     uint pad5;
+    DdgiCascade ddgiCascades[DDGI_MAX_CASCADES];
 };
 
 // ---------------------------------------------------------------------------------------------
