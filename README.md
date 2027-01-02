@@ -4,6 +4,19 @@ A learning-focused, modern game engine in C++20 with Vulkan 1.3.
 The long-term goal is to understand and implement the ideas behind UE5-class tech
 (GPU-driven rendering, virtualized geometry, dynamic GI, virtual shadow maps).
 
+![A valley of photoscanned rocks and plants, rendered in real time by Ember](docs/images/valley.jpg)
+
+| | |
+|---|---|
+| ![A damaged sci-fi helmet under an HDR sky](docs/images/helmet.jpg) **PBR materials** with image-based lighting, clustered lights, cascaded shadows, glass and TAA | ![A closed room lit through a window, with red and green light bouncing off the walls](docs/images/room-gi.jpg) **Dynamic global illumination**: ray-traced probes (DDGI) plus screen-space GI. The only light is the sun through a window |
+| ![City blocks and spheres, each meshlet in its own color](docs/images/meshlets.jpg) **GPU-driven geometry**: mesh shaders, Hi-Z occlusion culling, and streamed cluster LOD in the style of Nanite (debug view: meshlets) | ![The same room with its grid of light probes shown as spheres](docs/images/ddgi-probes.jpg) **Built-in debug views** for every major system (here: the DDGI probes) |
+
+![The editor: performance, memory and render graph panels around the viewport, with the scene tree and inspector](docs/images/editor.jpg)
+
+<sub>Valley models: [Poly Haven](https://polyhaven.com) (CC0). Helmet: "Damaged Helmet" by ctxwing, based on
+theblueturtle_'s model, from the Khronos [glTF Sample Assets](https://github.com/KhronosGroup/glTF-Sample-Assets)
+(CC BY 4.0 / CC BY-NC 4.0).</sub>
+
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the engine is structured
 - [docs/ROADMAP.md](docs/ROADMAP.md): phases and what's done
 
