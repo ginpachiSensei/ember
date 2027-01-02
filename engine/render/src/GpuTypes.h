@@ -130,8 +130,11 @@ struct FrameData {
     f32 ddgiViewBias;
     f32 ddgiMaxDistance; // depth moments are clamped to this
     u32 pad4;
+    u64 ddgiProbeOffsets; // vec4 per probe: where relocation moved it from its grid position (xyz)
+    f32 ddgiMinFrontDistance; // relocation keeps probes at least this far from surfaces
+    u32 pad5;
 };
-static_assert(sizeof(FrameData) == 1040); // 11 matrices + 21 rows of 16 bytes
+static_assert(sizeof(FrameData) == 1056); // 11 matrices + 22 rows of 16 bytes
 
 // --- GPU-driven rendering ------------------------------------------------------------------------
 

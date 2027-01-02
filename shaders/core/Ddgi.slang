@@ -5,7 +5,9 @@
 // weighted mean radiance around a normal, like the irradiance map) and the mean and mean square of
 // the distance to the nearest surface in each direction. Shading blends the 8 probes around a point,
 // weighted by trilinear position, by which side of the surface they are on, and by a Chebyshev
-// visibility test against the distance moments, so light doesn't leak through walls.
+// visibility test against the distance moments, so light doesn't leak through walls. Probes are
+// moved off their grid positions out of geometry and away from surfaces (relocation); the cell a
+// point falls in is still picked on the grid.
 //
 // References: Majercik et al., "Dynamic Diffuse Global Illumination with Ray-Traced Irradiance
 // Fields" (JCGT 2019); Majercik et al., "Scaling Probe-Based Real-Time Dynamic Global Illumination
@@ -56,9 +58,15 @@ uint3 ddgiProbeCoord(FrameData frame, uint index)
     return c;
 }
 
-float3 ddgiProbePosition(FrameData frame, uint3 c)
+// Where the probe sits on the grid, and where relocation (ddgi.slang, csRelocate) actually put it.
+float3 ddgiGridPosition(FrameData frame, uint3 c)
 {
     return frame.ddgiOrigin + float3(c) * frame.ddgiSpacing;
+}
+
+float3 ddgiProbePosition(FrameData frame, uint3 c)
+{
+    return ddgiGridPosition(frame, c) + frame.ddgiProbeOffsets[ddgiProbeIndex(frame, c)].xyz;
 }
 
 // The atlas uv of direction `dir` in probe `index`'s tile (interior texels: `texels`).

@@ -61,7 +61,7 @@ Useful flags: `--hdr` (photo sky instead of the procedural one), `--scene <file>
 captures, which otherwise use the built-in scene),
 `--capture out.png` (render once assets are loaded, save, exit; add `--capture-ui` to include the UI), `--view 2` (debug views;
 13 = motion vectors, best with `--no-taa`; 14 = hardware vs software rasterizer; 15 = diffuse
-irradiance, to compare GI on and off; 16 = the ray traced scene, as GI rays see it),
+irradiance, to compare GI on and off; 16 = the ray traced scene, as GI rays see it; 17 = the same with the DDGI probes),
 `--camera x,y,z,yaw,pitch`, `--sun azimuth,elevation`, `--import <file.glb>` (repeatable), `--no-taa`,
 `--no-ssgi` (no screen-space GI), `--no-ddgi` (no ray-traced probe GI), `--room` (a closed room lit
 through a window, for GI tests), `--display <n|off>` (open the window on display n, -1 = the last,

@@ -71,6 +71,14 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.render.ssgi = false;
         } else if (arg == "--no-ddgi") {
             desc.render.ddgi = false;
+        } else if (arg == "--no-ddgi-relocation") {
+            desc.render.ddgiRelocation = false;
+        } else if (arg == "--ddgi-rays" && hasValue) {
+            desc.render.ddgiRaysPerProbe = static_cast<u32>(std::stoul(argv[++i]));
+        } else if (arg == "--ddgi-max-probes" && hasValue) {
+            desc.render.ddgiMaxProbes = static_cast<u32>(std::stoul(argv[++i]));
+        } else if (arg == "--ddgi-hysteresis" && hasValue) {
+            desc.render.ddgiHysteresis = std::stof(argv[++i]);
         } else if (arg == "--no-taa") {
             desc.render.taa = false;
         } else {

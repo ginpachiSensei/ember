@@ -9,6 +9,9 @@
 //   csUpdateIrradiance  one group per probe: each texel of its octahedral map (border included,
 //                       as a copy of the interior texel it mirrors) averages the rays around its
 //                       direction, cosine weighted, and blends that into last frame's value.
+//   csRelocate          one thread per probe, after the trace: moves the probe (an offset from its
+//                       grid position, at most 45% of a cell) out of geometry it is inside, and
+//                       away from surfaces it is too close to; otherwise back towards the grid.
 //   csUpdateDepth       the same for the distance moments, with a much sharper lobe.
 
 #include "core/Ddgi.slang"
@@ -31,6 +34,7 @@ struct DdgiPush {
 [[vk::push_constant]] DdgiPush pc;
 
 static const uint DDGI_HISTORY = 1;
+static const float DDGI_BACKFACE_SCALE = 0.2; // back face hits store -distance * this
 static const uint DDGI_MAX_RAYS = 256;
 
 // Ray `i` of `n`: points spread evenly over the sphere (spherical Fibonacci), then rotated.
@@ -66,7 +70,7 @@ void csTrace(uint3 id : SV_DispatchThreadID)
     } else {
         RtSurface s = rtSurface(frame, hit, direction);
         if (s.backFace) {
-            result = float4(0.0, 0.0, 0.0, -hit.t * 0.2); // shortened, so the probe sees a wall close by
+            result = float4(0.0, 0.0, 0.0, -hit.t * DDGI_BACKFACE_SCALE); // shortened: the probe sees a wall close by
         } else {
             float3 albedo = rtBaseColor(frame, s);
             float3 L = normalize(frame.sunDirection);
@@ -88,6 +92,78 @@ void csTrace(uint3 id : SV_DispatchThreadID)
 
 // The probe's rays, shared by the group: direction and hit distance together (what both updates
 // test first), radiance apart.
+// Relocation (RTXGI's rules, Majercik et al. 2021): from this frame's rays, each probe moves
+//   - out of geometry it is inside (over a quarter of its rays hit back faces): through the
+//     closest back face, a little past it;
+//   - away from a surface closer than ddgiMinFrontDistance: towards its farthest hit, if that
+//     points away from the closest one;
+//   - otherwise back towards its grid position, as far as the clearance allows.
+// A move that would take it further than 45% of a cell from the grid (an ellipsoid) is dropped.
+// Offsets start at zero when the grid is (re)fitted.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csRelocate(uint3 id : SV_DispatchThreadID)
+{
+    uint probe = id.x;
+    if (probe >= pc.probeCount) {
+        return;
+    }
+    FrameData frame = *pc.frame;
+    Texture2D<float4> rays = gTextures[NonUniformResourceIndex(pc.rays)];
+    float4* offsets = frame.ddgiProbeOffsets;
+    float3 offset = offsets[probe].xyz;
+
+    uint backFaces = 0;
+    float closestBack = 1e27;
+    uint closestBackRay = 0;
+    float closestFront = 1e27;
+    uint closestFrontRay = 0;
+    float farthestFront = 0.0;
+    uint farthestFrontRay = 0;
+    for (uint i = 0; i < pc.rayCount; ++i) {
+        float d = rays.Load(int3(i, probe, 0)).a;
+        if (d < 0.0) {
+            ++backFaces;
+            float distance = -d / DDGI_BACKFACE_SCALE;
+            if (distance < closestBack) {
+                closestBack = distance;
+                closestBackRay = i;
+            }
+        } else {
+            if (d < closestFront) {
+                closestFront = d;
+                closestFrontRay = i;
+            }
+            if (d > farthestFront) {
+                farthestFront = d;
+                farthestFrontRay = i;
+            }
+        }
+    }
+
+    float3 moved = offset;
+    float minFront = frame.ddgiMinFrontDistance;
+    if (backFaces * 4 > pc.rayCount) {
+        moved = offset + rayDirection(closestBackRay) * (closestBack + minFront * 0.5);
+    } else if (closestFront < minFront) {
+        float3 closestDir = rayDirection(closestFrontRay);
+        float3 farthestDir = rayDirection(farthestFrontRay);
+        if (dot(closestDir, farthestDir) <= 0.0) {
+            moved = offset + farthestDir * min(farthestFront, minFront); // a step at a time
+        }
+    } else if (closestFront > minFront) {
+        float back = min(closestFront - minFront, length(offset));
+        if (back > 0.0) {
+            moved = offset - normalize(offset) * back;
+        }
+    }
+    float3 normalized = moved / frame.ddgiSpacing;
+    if (dot(normalized, normalized) < 0.45 * 0.45) {
+        offset = moved;
+    }
+    offsets[probe] = float4(offset, 0.0);
+}
+
 groupshared float4 sDirectionDistance[DDGI_MAX_RAYS];
 groupshared float3 sRadiance[DDGI_MAX_RAYS];
 
