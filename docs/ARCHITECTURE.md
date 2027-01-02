@@ -126,12 +126,14 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
   ```
   [IBL bake, only when the sky changes]   [light culling: lights -> 16x9x24 clusters]
   skinning (compute: skinned vertices + last frame's positions, only when something is skinned)
+  ray tracing scene (new models' BLASes, this frame's TLAS) -> DDGI trace -> DDGI irradiance
+  -> DDGI depth (ray queries; only with ray tracing support)
   cull (early) -> visibility (early) -> software raster (early) -> Hi-Z pyramid
   -> cull (late) -> visibility (late) -> software raster (late) -> software raster merge
   -> view depth -> [SSAO -> SSAO blur]
                    [cull (shadows)] -> shadow cascades (4 in one atlas)   <- overlaps SSAO
   -> SSGI trace -> SSGI temporal -> SSGI blur (half res; reads last frame's TAA history)
-  material resolve (compute: per pixel, sun + CSM, clustered lights, SSGI or IBL diffuse x SSAO,
+  material resolve (compute: per pixel, sun + CSM, clustered lights, SSGI / DDGI / IBL diffuse x SSAO,
                     IBL specular, sky; HDR + motion vectors)
   -> transparent (blended draws, CPU sorted back to front, forward lit) -> TAA (history ping-pong) -> bloom (half-res mip chain) -> auto exposure (histogram) -> tonemap -> ImGui
   ```
@@ -200,6 +202,15 @@ ECS world --extract--> RenderScene --> Render Graph --> RHI
     ids and `SV_Depth` into the visibility and depth buffers (nearest wins) and clears the pixels.
   - Id views match hardware-only captures. On `--stress 64 --no-lod` the geometry passes go from
     0.35 to 0.25 ms. With LOD on the test meshes, few meshlets qualify, and it costs ~0.035 ms.
+- **DDGI** (Phase 7; [design](design/ddgi.md)). A grid of irradiance probes over the scene, updated
+  every frame with hardware ray queries.
+  - Rays trace a fixed-detail proxy of each model: one cut of its cluster LOD DAG, a BLAS per
+    mesh. A TLAS is rebuilt per frame.
+  - Probes keep octahedral irradiance and distance-moment maps. Sampling blends 8 probes with
+    backface and Chebyshev visibility weights, so light doesn't leak through walls.
+  - It lights SSGI's misses, transparent surfaces and everything without SSGI. This stops sky light
+    leaking into closed rooms.
+  - ~0.7-1.0 ms for ~3.8k probes x 128 rays on an RTX 4060.
 - **Screen-space GI** (Phase 7; [design](design/ssgi.md)). Diffuse bounce light from what is on
   screen.
   - At half resolution, one cosine-weighted ray per pixel is marched through the view depth.

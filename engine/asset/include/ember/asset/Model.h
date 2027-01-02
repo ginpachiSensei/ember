@@ -285,6 +285,22 @@ void buildMeshlets(Model& model);
 // start of the meshlet's group page and triangleOffset bytes from it (see LodGroup).
 std::vector<Meshlet> pageMeshlets(const Model& model);
 
+// A fixed-detail copy of a model's geometry for ray tracing: one cut of each primitive's cluster LOD
+// DAG, the meshlets with error <= E < parentError, where E is errorFraction times the primitive's
+// bounding radius. Rays (GI, shadows) don't need full detail, and a cut of the DAG is watertight.
+// Cuts at the same E come out the same however the model is drawn, streamed or not.
+struct RayTracingProxy {
+    struct Range {
+        u32 firstIndex = 0; // into indices
+        u32 triangleCount = 0;
+    };
+    AssetVector<Vertex> vertices; // the vertices the cut uses, compacted
+    AssetVector<u32> indices;     // into vertices
+    std::vector<Range> primitives; // parallel to Model::primitives
+};
+// Needs the model's meshlets and DAG (buildMeshlets). errorFraction 0 keeps full detail.
+RayTracingProxy buildRayTracingProxy(const Model& model, f32 errorFraction);
+
 // --- Procedural shapes (test scenes) ---------------------------------------------------------
 u32 addMaterial(Model& model, const Material& material);
 u32 addSphereMesh(Model& model, u32 material, f32 radius = 1.0f, u32 segments = 48, u32 rings = 32);

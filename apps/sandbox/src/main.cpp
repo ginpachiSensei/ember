@@ -8,6 +8,8 @@
 //   --hdr                start with the HDR sky (content/hdri/sky.hdr) instead of the procedural one
 //   --camera x,y,z,yaw,pitch   start camera (degrees)       --sun azimuth,elevation (degrees)
 //   --stress <n>         stress scene: n x n city blocks (~2.4 draws each) instead of the default scene
+//   --room               room scene: a closed room with red and green walls, sunlit through a window
+//                        (global illumination tests: all its indirect light is bounced sunlight)
 //   --import <file>      import a .glb/.gltf at startup and place it in front of the camera (repeatable),
 //                        like dropping it on the window or the Assets panel's "Import model..." button
 //   --orbit <seconds>    circle the camera around the origin, a turn per <seconds>, moving in to a
@@ -58,6 +60,8 @@ Options parseOptions(const std::vector<std::string>& args)
             options.sun = parseFloats<2>(args[++i]);
         } else if (arg == "--stress" && hasValue) {
             options.stressGrid = static_cast<u32>(std::stoul(args[++i]));
+        } else if (arg == "--room") {
+            options.room = true;
         } else if (arg == "--orbit" && hasValue) {
             options.orbitSeconds = std::stof(args[++i]);
         } else if (arg == "--import" && hasValue) {
@@ -159,6 +163,39 @@ asset::Model makeStressBox()
                                                     .metallicFactor = 0.0f,
                                                     .roughnessFactor = 0.7f});
     model.instances.push_back({mat4(1.0f), asset::addCubeMesh(model, material, 0.5f)});
+    return model;
+}
+
+// A closed room, 8 x 4 x 8 m inside, with a window in the red (-X) wall; the opposite wall is green,
+// the rest white, with two boxes on the floor. Lit only by the sun through the window (and the bit of
+// sky it shows), so everything else in it is bounced light.
+asset::Model makeRoom()
+{
+    asset::Model model;
+    model.name = "Room";
+    auto material = [&](vec3 color) {
+        return asset::addMaterial(model, {.baseColorFactor = vec4(color, 1.0f), .metallicFactor = 0.0f, .roughnessFactor = 0.8f});
+    };
+    const u32 white = asset::addCubeMesh(model, material(vec3(0.75f)), 0.5f);
+    const u32 red = asset::addCubeMesh(model, material(vec3(0.75f, 0.08f, 0.06f)), 0.5f);
+    const u32 green = asset::addCubeMesh(model, material(vec3(0.1f, 0.65f, 0.12f)), 0.5f);
+    auto box = [&](u32 mesh, vec3 center, vec3 size, f32 yawDegrees = 0.0f) {
+        const mat4 m = glm::translate(mat4(1.0f), center) * glm::rotate(mat4(1.0f), glm::radians(yawDegrees), vec3(0, 1, 0)) *
+                       glm::scale(mat4(1.0f), size);
+        model.instances.push_back({m, mesh});
+    };
+    box(white, {0.0f, -0.1f, 0.0f}, {8.4f, 0.2f, 8.4f});  // floor
+    box(white, {0.0f, 4.1f, 0.0f}, {8.4f, 0.2f, 8.4f});   // ceiling
+    box(white, {0.0f, 2.0f, -4.1f}, {8.4f, 4.4f, 0.2f});  // back
+    box(white, {0.0f, 2.0f, 4.1f}, {8.4f, 4.4f, 0.2f});   // front (behind the camera)
+    box(green, {4.1f, 2.0f, 0.0f}, {0.2f, 4.4f, 8.4f});   // right
+    // Left, red, around a 3 x 1.6 m window (z -1.5..1.5, y 1.2..2.8).
+    box(red, {-4.1f, 0.5f, 0.0f}, {0.2f, 1.4f, 8.4f});
+    box(red, {-4.1f, 3.5f, 0.0f}, {0.2f, 1.4f, 8.4f});
+    box(red, {-4.1f, 2.0f, -2.85f}, {0.2f, 1.6f, 2.7f});
+    box(red, {-4.1f, 2.0f, 2.85f}, {0.2f, 1.6f, 2.7f});
+    box(white, {1.5f, 0.75f, -1.2f}, vec3(1.5f), 15.0f);
+    box(white, {-1.2f, 1.25f, -2.3f}, {1.2f, 2.5f, 1.2f}, -20.0f);
     return model;
 }
 
@@ -267,6 +304,19 @@ void Sandbox::buildDefaultScene(runtime::Engine& engine)
     scene.updateTransforms();
 }
 
+void Sandbox::buildRoomScene(runtime::Engine& engine)
+{
+    scene::Scene& scene = engine.world().scene();
+    scene.clear();
+    selected = scene::kNullEntity;
+    const scene::Entity sun = scene.create("Sun");
+    scene.registry().emplace<scene::DirectionalLight>(sun);
+    setSunAngles(scene, -75.0f, 28.0f); // low, from -X: through the window onto the floor
+    const scene::Entity room = scene.create("Room");
+    scene.registry().emplace<scene::MeshRenderer>(room, kRoomModel);
+    scene.updateTransforms();
+}
+
 // A city grid for measuring GPU culling at scale: 4 m blocks, each either a building (a box of
 // random height, which hides what is behind it from street level) or three spheres. With the camera
 // in a street, frustum culling removes most draws and occlusion culling most of the rest.
@@ -321,10 +371,13 @@ bool Sandbox::onInit(runtime::Engine& engine)
     world.registerBuiltInModel(engine.renderer(), kTestSceneModel, makeTestShapes());
     world.registerBuiltInModel(engine.renderer(), kStressSphereModel, makeStressSphere());
     world.registerBuiltInModel(engine.renderer(), kStressBoxModel, makeStressBox());
+    world.registerBuiltInModel(engine.renderer(), kRoomModel, makeRoom());
 
     const bool capturing = engine.desc().capture.enabled();
     if (options.stressGrid > 0) {
         buildStressScene(engine, options.stressGrid);
+    } else if (options.room) {
+        buildRoomScene(engine);
     } else if (!(fs::exists(options.scenePath) && (!capturing || options.sceneGiven) &&
                  world.scene().loadFile(options.scenePath))) {
         buildDefaultScene(engine); // automated captures use the default scene unless --scene names one
@@ -352,6 +405,11 @@ bool Sandbox::onInit(runtime::Engine& engine)
         camera.position = vec3(options.stressGrid % 2 == 0 ? 0.0f : 2.0f, 1.7f, static_cast<f32>(options.stressGrid) * 2.0f + 4.0f);
         camera.pitch = 0.0f;
         fly.speed = 15.0f;
+    }
+    if (options.room) {
+        camera.position = vec3(0.5f, 1.7f, 3.6f); // inside, by the front wall
+        camera.yaw = glm::radians(-8.0f);
+        camera.pitch = glm::radians(-12.0f);
     }
     if (options.camera) {
         const auto& c = *options.camera;

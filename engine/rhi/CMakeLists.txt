@@ -7,6 +7,7 @@ add_library(ember_rhi STATIC
     src/vulkan/VulkanDevice.cpp
     src/vulkan/VulkanResources.cpp
     src/vulkan/VulkanCommandList.cpp
+    src/vulkan/VulkanRayTracing.cpp
     src/vulkan/VmaUsage.cpp
     src/vulkan/VmaUsage.h
 )

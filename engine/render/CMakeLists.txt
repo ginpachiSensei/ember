@@ -2,6 +2,8 @@ add_library(ember_render STATIC
     src/Renderer.cpp
     src/ClusterStreaming.cpp
     src/ClusterStreaming.h
+    src/RayTracing.cpp
+    src/RayTracing.h
     src/RenderGraph.cpp
     src/ShaderLibrary.cpp
     src/ShaderLibrary.h

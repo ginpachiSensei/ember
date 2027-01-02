@@ -114,8 +114,24 @@ struct FrameData {
     u32 streamFrame;    // never 0, so cleared words never match
     u32 giTexture;      // sampled index: screen-space GI, half resolution; kNoTexture: off
     u32 pad2;
+
+    u64 rtInstances; // ray tracing: RtInstance per TLAS instance (its customIndex)
+    u32 scene;       // ray tracing: the TLAS's index in gScenes; kNoTexture: no ray tracing
+    u32 pad3;
+
+    // DDGI probe grid (ddgi.slang, core/Ddgi.slang)
+    vec3 ddgiOrigin;     // world position of probe (0, 0, 0)
+    u32 ddgiIrradiance;  // sampled index: this frame's irradiance atlas; kNoTexture: no DDGI
+    vec3 ddgiSpacing;    // between probes, per axis
+    u32 ddgiDepth;       // sampled index: this frame's depth moments atlas
+    uvec3 ddgiCounts;    // probes per axis
+    u32 ddgiTilesPerRow; // atlas layout: probe i is tile (i % tilesPerRow, i / tilesPerRow)
+    f32 ddgiNormalBias;  // sample offsets, meters
+    f32 ddgiViewBias;
+    f32 ddgiMaxDistance; // depth moments are clamped to this
+    u32 pad4;
 };
-static_assert(sizeof(FrameData) == 960); // 11 matrices + 16 rows of 16 bytes
+static_assert(sizeof(FrameData) == 1040); // 11 matrices + 21 rows of 16 bytes
 
 // --- GPU-driven rendering ------------------------------------------------------------------------
 
@@ -413,6 +429,51 @@ struct BloomPush {
     uvec2 size;
 };
 static_assert(sizeof(BloomPush) == 40);
+
+// --- Ray tracing (RayTracing.h, core/RayTracing.slang) ------------------------------------------
+
+// What a ray hit, by the TLAS instance's customIndex: its proxy geometry and materials.
+struct RtInstance {
+    u64 vertices;   // asset::Vertex, the model's proxy
+    u64 indices;    // u32, into vertices
+    u64 geometries; // RtGeometry by the hit's geometry index
+    u64 materials;  // the model's gpu::Material array
+};
+static_assert(sizeof(RtInstance) == 32);
+
+struct RtGeometry {
+    u32 firstIndex; // the primitive's triangles in RtInstance::indices
+    u32 material;
+};
+static_assert(sizeof(RtGeometry) == 8);
+
+struct RayTracedPush {
+    u64 frame;
+    u32 target; // storage index: HDR color
+    u32 pad;
+    uvec2 size;
+};
+static_assert(sizeof(RayTracedPush) == 24);
+
+inline constexpr u32 kDdgiIrradianceTexels = 8; // per probe, without the 1-texel border
+inline constexpr u32 kDdgiDepthTexels = 16;
+inline constexpr u32 kDdgiMaxRays = 256;
+inline constexpr u32 kDdgiHistory = 1;  // the previous atlases hold valid data
+struct DdgiPush {
+    u64 frame;
+    u32 rays;       // trace: storage; update: sampled. Radiance (rgb) and hit distance (a) per ray
+    u32 irradiance; // sampled: last frame's irradiance atlas
+    u32 depth;      // sampled: last frame's depth atlas
+    u32 target;     // storage: the atlas being updated
+    u32 rayCount;   // per probe
+    u32 probeCount;
+    f32 hysteresis; // how much of last frame's value a texel keeps
+    u32 flags;      // kDdgi*
+    u32 pad0;
+    u32 pad1;
+    vec4 rotation[3]; // this frame's random rotation of the ray directions (rows)
+};
+static_assert(sizeof(DdgiPush) == 96);
 
 struct ExposurePush {
     u32 source;

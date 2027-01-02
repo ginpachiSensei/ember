@@ -492,6 +492,10 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         if (stats.visibilityBuffer) {
             ImGui::TextDisabled("Cluster list: room for %u", stats.clusterCapacity);
         }
+        if (stats.ddgiProbes.x > 0) {
+            ImGui::Text("DDGI: %ux%ux%u probes, %.2f m apart", stats.ddgiProbes.x, stats.ddgiProbes.y, stats.ddgiProbes.z,
+                        stats.ddgiSpacing);
+        }
         if (stats.streamedModels > 0) {
             constexpr f32 kMiB = 1024.0f * 1024.0f;
             ImGui::Text("Streaming: %u of %u groups resident", stats.residentGroups, stats.streamedGroups);
@@ -524,7 +528,7 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
                                "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles",
-                               "LOD levels", "Motion vectors", "Rasterizer", "GI"};
+                               "LOD levels", "Motion vectors", "Rasterizer", "GI", "Ray traced"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);
@@ -541,6 +545,16 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         if (settings.ssgi) {
             ImGui::SliderFloat("GI ray length", &settings.ssgiRadius, 0.25f, 10.0f, "%.2f m");
             ImGui::SliderFloat("GI thickness", &settings.ssgiThickness, 0.02f, 2.0f, "%.2f m");
+        }
+        ImGui::Checkbox("DDGI", &settings.ddgi);
+        ImGui::SetItemTooltip("Ray traced irradiance probes over the scene: light for what screen-space GI\n"
+                              "can't see. Needs ray queries.");
+        if (settings.ddgi) {
+            ImGui::SliderFloat("DDGI hysteresis", &settings.ddgiHysteresis, 0.5f, 0.995f, "%.3f");
+            int rays = static_cast<int>(settings.ddgiRaysPerProbe);
+            if (ImGui::SliderInt("DDGI rays per probe", &rays, 32, 256)) {
+                settings.ddgiRaysPerProbe = static_cast<u32>(rays);
+            }
         }
         ImGui::Checkbox("SSAO", &settings.ssao);
         if (settings.ssao) {

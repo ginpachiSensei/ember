@@ -69,6 +69,8 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.display = parseDisplay(argv[++i]);
         } else if (arg == "--no-ssgi") {
             desc.render.ssgi = false;
+        } else if (arg == "--no-ddgi") {
+            desc.render.ddgi = false;
         } else if (arg == "--no-taa") {
             desc.render.taa = false;
         } else {

@@ -53,6 +53,18 @@ struct Light {
 
 static const uint NO_TEXTURE = 0xffffffffu; // a bindless index that means "none"
 
+// Ray tracing: what a TLAS instance (by customIndex) is made of (core/RayTracing.slang).
+struct RtGeometry {
+    uint firstIndex; // the primitive's triangles in RtInstance::indices
+    uint material;
+};
+struct RtInstance {
+    Vertex* vertices; // the model's ray tracing proxy
+    uint* indices;
+    RtGeometry* geometries; // by the hit's geometry index
+    Material* materials;
+};
+
 struct FrameData {
     float4x4 view;
     float4x4 proj;               // with the TAA jitter
@@ -117,6 +129,22 @@ struct FrameData {
     uint streamFrame;     // never 0, so cleared words never match
     uint giTexture;       // sampled index: screen-space GI (ssgi.slang), half resolution; NO_TEXTURE: off
     uint pad2;
+
+    RtInstance* rtInstances; // ray tracing (core/RayTracing.slang): per TLAS instance (customIndex)
+    uint scene;              // the TLAS in gScenes; NO_TEXTURE: no ray tracing
+    uint pad3;
+
+    // DDGI probe grid (ddgi.slang, core/Ddgi.slang)
+    float3 ddgiOrigin;     // world position of probe (0, 0, 0)
+    uint ddgiIrradiance;   // sampled: this frame's irradiance atlas; NO_TEXTURE: no DDGI
+    float3 ddgiSpacing;    // between probes, per axis
+    uint ddgiDepth;        // sampled: this frame's depth moments atlas
+    uint3 ddgiCounts;      // probes per axis
+    uint ddgiTilesPerRow;  // atlas layout: probe i is tile (i % tilesPerRow, i / tilesPerRow)
+    float ddgiNormalBias;  // sample offsets, meters
+    float ddgiViewBias;
+    float ddgiMaxDistance; // depth moments are clamped to this
+    uint pad4;
 };
 
 // ---------------------------------------------------------------------------------------------

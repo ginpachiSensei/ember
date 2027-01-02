@@ -17,6 +17,7 @@ namespace fs = std::filesystem;
 inline constexpr Guid kTestSceneModel{0x00000000000e3be4ull, 0x0000000000000001ull};
 inline constexpr Guid kStressSphereModel{0x00000000000e3be4ull, 0x0000000000000002ull}; // for the stress scene
 inline constexpr Guid kStressBoxModel{0x00000000000e3be4ull, 0x0000000000000003ull};
+inline constexpr Guid kRoomModel{0x00000000000e3be4ull, 0x0000000000000004ull}; // for the room scene
 
 // The sandbox's own flags; the engine's are in runtime::EngineDesc.
 struct Options {
@@ -26,6 +27,7 @@ struct Options {
     std::optional<std::array<f32, 5>> camera;
     std::optional<std::array<f32, 2>> sun;
     u32 stressGrid = 0; // > 0: build the stress scene (n x n city blocks) instead of the default one
+    bool room = false;  // build the room scene (a closed room lit through a window: GI tests)
     std::vector<fs::path> imports; // --import: models to import at startup, as if dropped on the window
     f32 orbitSeconds = 0.0f; // > 0: the camera circles the origin, a turn per this many seconds
 };
@@ -46,6 +48,7 @@ public:
 
     void buildDefaultScene(runtime::Engine& engine);
     void buildStressScene(runtime::Engine& engine, u32 grid);
+    void buildRoomScene(runtime::Engine& engine);
 
     // Model import (Import.cpp): dropped files, the Assets panel's button and --import all end up
     // in importFile; updateImports (every frame) turns finished imports into placed entities.

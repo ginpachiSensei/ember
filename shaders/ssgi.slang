@@ -19,6 +19,7 @@
 // for Real-Time Global Illumination" (UE5's screen traces, SIGGRAPH 2021).
 
 #include "core/Common.slang"
+#include "core/Ddgi.slang"
 
 struct SsgiPush {
     FrameData* frame;
@@ -176,7 +177,12 @@ void csTrace(uint3 id : SV_DispatchThreadID)
                            : float3(0.0);
         }
     }
-    if (!fromScreen) {
+    if (!fromScreen && ddgiEnabled(frame)) {
+        // What the screen can't show, the probes know: their irradiance here stands in for the
+        // missed ray (all rays missing gives exactly DDGI; all hitting, pure screen-space GI).
+        float3 worldP = worldPosition(frame, p);
+        radiance = ddgiIrradiance(frame, worldP, worldN, normalize(frame.cameraPosition - worldP));
+    } else if (!fromScreen) {
         // The environment, blurred a little (a cosine lobe's worth of it would be the irradiance map).
         float lod = 0.6 * float(frame.prefilteredMipCount - 1);
         radiance = sampleCube(frame.prefilteredMap, frame.clampSampler, worldDir, lod).rgb * frame.iblIntensity;

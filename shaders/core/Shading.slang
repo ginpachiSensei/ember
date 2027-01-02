@@ -7,6 +7,7 @@
 // the sun with cascaded shadows, clustered point/spot lights, image-based lighting with SSAO.
 
 #include "core/Common.slang"
+#include "core/Ddgi.slang"
 #include "core/Pbr.slang"
 
 // Everything shading needs to know about the visible point.
@@ -295,6 +296,9 @@ float3 shadePoint(FrameData frame, Material m, ShadingPoint p)
     s.emissive = emissive;
 
     float3 V = normalize(frame.cameraPosition - p.worldPos);
+    if (gi.w <= 0.0 && ddgiEnabled(frame)) {
+        gi = float4(ddgiIrradiance(frame, p.worldPos, N, V), 1.0); // no screen-space GI here: the probes
+    }
     float3 L = normalize(frame.sunDirection);
     uint cascade;
     float shadow = sunShadow(frame, p.worldPos, p.normal, L, viewZ, p.pixel, cascade);

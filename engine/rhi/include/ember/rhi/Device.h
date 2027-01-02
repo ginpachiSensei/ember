@@ -117,6 +117,18 @@ public:
     HeapHandle createHeap(u64 size, u32 memoryTypeBits, const char* debugName = nullptr);
     void destroyHeap(HeapHandle heap); // destroy the resources placed in it first
 
+    // --- Ray tracing (Features::rayQuery) -------------------------------------------------------
+    // An acceleration structure lives in a range of a buffer with AccelerationStructure usage;
+    // sizes come from the *Sizes functions. Build it with CommandList::buildBlas / buildTlas.
+    // Top-level ones get a slot in the bindless table (gScenes in core/Bindless.slang).
+    AccelerationStructureSizes blasSizes(std::span<const BlasTriangles> geometries) const;
+    AccelerationStructureSizes tlasSizes(u32 instanceCount) const;
+    AccelerationStructureHandle createAccelerationStructure(bool topLevel, BufferHandle buffer, u64 offset, u64 size,
+                                                            const char* debugName = nullptr);
+    void destroyAccelerationStructure(AccelerationStructureHandle structure);
+    u64 accelerationStructureAddress(AccelerationStructureHandle structure) const; // for instances
+    u32 bindlessIndex(AccelerationStructureHandle topLevel) const;
+
     // --- Pipelines -----------------------------------------------------------------------------
     PipelineHandle createGraphicsPipeline(const GraphicsPipelineDesc& desc); // invalid handle on failure
     PipelineHandle createComputePipeline(const ComputePipelineDesc& desc);
@@ -136,6 +148,7 @@ public:
         bool meshShaders = false; // VK_EXT_mesh_shader: task + mesh shader pipelines
         bool bufferInt64Atomics = false; // 64-bit atomic min/max on storage buffers (software rasterizer)
         bool fragmentStores = false;     // fragment shaders may write storage buffers (software raster merge)
+        bool rayQuery = false;           // VK_KHR_ray_query + acceleration structures (DDGI)
     };
     const Features& features() const;
 

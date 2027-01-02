@@ -16,6 +16,9 @@
 [[vk::binding(2, 0)]] RWTexture2D<float4> gStorage[];
 [[vk::binding(2, 0)]] RWTexture2DArray<float4> gStorageArray[];
 
+// Top-level acceleration structures (only on GPUs with ray queries; Device::bindlessIndex).
+[[vk::binding(3, 0)]] RaytracingAccelerationStructure gScenes[];
+
 float4 sampleTexture(uint texture, uint sampler, float2 uv)
 {
     return gTextures[NonUniformResourceIndex(texture)].Sample(gSamplers[NonUniformResourceIndex(sampler)], uv);

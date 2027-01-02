@@ -1,0 +1,196 @@
+// DDGI probe update (core/Ddgi.slang has the layout and the sampling), every frame:
+//
+//   csTrace             one thread per ray: rayCount rays per probe in a spherical Fibonacci
+//                       spiral, randomly rotated each frame. A hit is shaded with the sun (and a
+//                       ray traced shadow), emission and last frame's probes (so light bounces
+//                       again every frame); a miss sees the environment. Writes radiance and hit
+//                       distance (negative: the back of a single-sided surface, i.e. the probe is
+//                       inside something).
+//   csUpdateIrradiance  one group per probe: each texel of its octahedral map (border included,
+//                       as a copy of the interior texel it mirrors) averages the rays around its
+//                       direction, cosine weighted, and blends that into last frame's value.
+//   csUpdateDepth       the same for the distance moments, with a much sharper lobe.
+
+#include "core/Ddgi.slang"
+#include "core/RayTracing.slang"
+
+struct DdgiPush {
+    FrameData* frame;
+    uint rays;       // trace: storage; update: sampled
+    uint irradiance; // sampled: last frame's irradiance atlas
+    uint depth;      // sampled: last frame's depth atlas
+    uint target;     // storage: the atlas being updated
+    uint rayCount;
+    uint probeCount;
+    float hysteresis;
+    uint flags;      // DDGI_*
+    uint pad0;
+    uint pad1;
+    float4 rotation[3]; // rows
+};
+[[vk::push_constant]] DdgiPush pc;
+
+static const uint DDGI_HISTORY = 1;
+static const uint DDGI_MAX_RAYS = 256;
+
+// Ray `i` of `n`: points spread evenly over the sphere (spherical Fibonacci), then rotated.
+float3 rayDirection(uint i)
+{
+    const float goldenAngle = 2.39996323;
+    float z = 1.0 - (2.0 * float(i) + 1.0) / float(pc.rayCount);
+    float r = sqrt(saturate(1.0 - z * z));
+    float phi = float(i) * goldenAngle;
+    float3 d = float3(r * cos(phi), r * sin(phi), z);
+    return float3(dot(pc.rotation[0].xyz, d), dot(pc.rotation[1].xyz, d), dot(pc.rotation[2].xyz, d));
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void csTrace(uint3 id : SV_DispatchThreadID)
+{
+    uint ray = id.x;
+    uint probe = id.y;
+    if (ray >= pc.rayCount || probe >= pc.probeCount) {
+        return;
+    }
+    FrameData frame = *pc.frame;
+    float3 origin = ddgiProbePosition(frame, ddgiProbeCoord(frame, probe));
+    float3 direction = rayDirection(ray);
+
+    float4 result;
+    RtHit hit = rtTraceClosest(frame, origin, direction, 0.0, 1e27);
+    if (hit.t < 0.0) {
+        // The environment the irradiance map is made from (the sun is lit directly, not in it).
+        float3 sky = sampleCube(frame.skyMap, frame.clampSampler, direction, 0).rgb * frame.iblIntensity;
+        result = float4(sky, 1e27);
+    } else {
+        RtSurface s = rtSurface(frame, hit, direction);
+        if (s.backFace) {
+            result = float4(0.0, 0.0, 0.0, -hit.t * 0.2); // shortened, so the probe sees a wall close by
+        } else {
+            float3 albedo = rtBaseColor(frame, s);
+            float3 L = normalize(frame.sunDirection);
+            float NdotL = saturate(dot(s.normal, L));
+            float3 surface = s.position + s.normal * 0.02;
+            float shadow = NdotL > 0.0 && !rtOccluded(frame, surface, L, 0.0, 1e27) ? 1.0 : 0.0;
+            float3 radiance = albedo / PI * (frame.sunColor * frame.sunIntensity * NdotL * shadow) + rtEmissive(frame, s);
+            if ((pc.flags & DDGI_HISTORY) != 0) {
+                // Last frame's probes light the hit: one more bounce each frame.
+                radiance += albedo * ddgiIrradianceFrom(frame, pc.irradiance, pc.depth, s.position, s.normal, -direction);
+            } else {
+                radiance += albedo * sampleCube(frame.irradianceMap, frame.clampSampler, s.normal, 0).rgb * frame.iblIntensity;
+            }
+            result = float4(radiance, hit.t);
+        }
+    }
+    gStorage[NonUniformResourceIndex(pc.rays)][uint2(ray, probe)] = result;
+}
+
+// The probe's rays, shared by the group: direction and hit distance together (what both updates
+// test first), radiance apart.
+groupshared float4 sDirectionDistance[DDGI_MAX_RAYS];
+groupshared float3 sRadiance[DDGI_MAX_RAYS];
+
+void loadRays(uint probe, uint thread, uint threads)
+{
+    Texture2D<float4> rays = gTextures[NonUniformResourceIndex(pc.rays)];
+    for (uint i = thread; i < pc.rayCount; i += threads) {
+        float4 ray = rays.Load(int3(i, probe, 0));
+        sDirectionDistance[i] = float4(rayDirection(i), ray.a);
+        sRadiance[i] = ray.rgb;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// A tile texel (border included) -> the direction of the interior texel it shows. Border texels
+// copy the interior texel across the octahedron's fold, so bilinear filtering wraps correctly.
+float3 texelDirection(uint2 texel, uint texels)
+{
+    int2 t = int2(texel);
+    int n = int(texels);
+    if (t.y == 0) {
+        t = int2(n + 1 - t.x, 1);
+    } else if (t.y == n + 1) {
+        t = int2(n + 1 - t.x, n);
+    }
+    if (t.x == 0) {
+        t = int2(1, n + 1 - t.y);
+    } else if (t.x == n + 1) {
+        t = int2(n, n + 1 - t.y);
+    }
+    float2 p = (float2(t - 1) + 0.5) / float(n) * 2.0 - 1.0;
+    return octDecode(p);
+}
+
+uint2 tileCorner(FrameData frame, uint probe, uint texels)
+{
+    return uint2(probe % frame.ddgiTilesPerRow, probe / frame.ddgiTilesPerRow) * (texels + 2);
+}
+
+[shader("compute")]
+[numthreads(10, 10, 1)]
+void csUpdateIrradiance(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    FrameData frame = *pc.frame;
+    uint probe = group.x;
+    loadRays(probe, index, 100);
+    float3 dir = texelDirection(local.xy, DDGI_IRRADIANCE_TEXELS);
+
+    float3 sum = 0.0;
+    float weightSum = 0.0;
+    uint backFaces = 0;
+    for (uint i = 0; i < pc.rayCount; ++i) {
+        float4 ray = sDirectionDistance[i];
+        backFaces += ray.w < 0.0 ? 1 : 0;
+        float weight = dot(dir, ray.xyz);
+        if (weight <= 0.0 || ray.w < 0.0) {
+            continue; // behind the texel's direction, or a back face (no light)
+        }
+        sum += sRadiance[i] * weight;
+        weightSum += weight;
+    }
+    float3 irradiance = weightSum > 1e-4 ? sum / weightSum : 0.0;
+    // A probe whose rays often hit back faces is inside something: what it sees is the inside of a
+    // wall, not the room. The alpha channel marks it, and sampling leaves it out (every texel of the
+    // tile counts the same rays, so the whole tile agrees). Decided afresh every frame.
+    float active = backFaces * 4 < pc.rayCount ? 1.0 : 0.0;
+
+    uint2 texel = tileCorner(frame, probe, DDGI_IRRADIANCE_TEXELS) + local.xy;
+    if ((pc.flags & DDGI_HISTORY) != 0) {
+        float3 previous = gTextures[NonUniformResourceIndex(pc.irradiance)].Load(int3(texel, 0)).rgb;
+        irradiance = lerp(irradiance, previous, pc.hysteresis);
+    }
+    gStorage[NonUniformResourceIndex(pc.target)][texel] = float4(irradiance, active);
+}
+
+[shader("compute")]
+[numthreads(18, 18, 1)]
+void csUpdateDepth(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+    FrameData frame = *pc.frame;
+    uint probe = group.x;
+    loadRays(probe, index, 324);
+    float3 dir = texelDirection(local.xy, DDGI_DEPTH_TEXELS);
+
+    float2 sum = 0.0;
+    float weightSum = 0.0;
+    for (uint i = 0; i < pc.rayCount; ++i) {
+        float4 ray = sDirectionDistance[i];
+        float cosine = dot(dir, ray.xyz);
+        if (cosine < 0.87) {
+            continue; // weight < 1e-3: not worth the pow (rays far from this texel's direction)
+        }
+        float weight = pow(cosine, 50.0);
+        float distance = min(abs(ray.w), frame.ddgiMaxDistance);
+        sum += float2(distance, distance * distance) * weight;
+        weightSum += weight;
+    }
+    float2 moments = weightSum > 1e-6 ? sum / weightSum : float2(frame.ddgiMaxDistance, frame.ddgiMaxDistance * frame.ddgiMaxDistance);
+
+    uint2 texel = tileCorner(frame, probe, DDGI_DEPTH_TEXELS) + local.xy;
+    if ((pc.flags & DDGI_HISTORY) != 0) {
+        float2 previous = gTextures[NonUniformResourceIndex(pc.depth)].Load(int3(texel, 0)).rg;
+        moments = lerp(moments, previous, pc.hysteresis);
+    }
+    gStorage[NonUniformResourceIndex(pc.target)][texel] = float4(moments, 0.0, 1.0);
+}

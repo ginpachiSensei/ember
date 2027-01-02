@@ -536,3 +536,48 @@ TEST_CASE("Groups and pages survive a cooked model round trip; pages are read fr
     }
     std::filesystem::remove(path);
 }
+
+TEST_CASE("Ray tracing proxies are DAG cuts: full detail at 0, the roots when coarse, always closed")
+{
+    const Model model = makeSphere(128, 96);
+    const Primitive& prim = model.primitives[0];
+    auto proxyTriangles = [&](const RayTracingProxy& proxy) {
+        REQUIRE(proxy.primitives.size() == 1);
+        std::vector<Triangle> triangles;
+        const RayTracingProxy::Range& range = proxy.primitives[0];
+        for (u32 t = 0; t < range.triangleCount; ++t) {
+            Triangle tri;
+            for (u32 k = 0; k < 3; ++k) {
+                const u32 index = proxy.indices[range.firstIndex + t * 3 + k];
+                REQUIRE(index < proxy.vertices.size());
+                tri[k] = proxy.vertices[index].position;
+            }
+            triangles.push_back(tri);
+        }
+        return triangles;
+    };
+
+    const std::vector<Triangle> full = proxyTriangles(buildRayTracingProxy(model, 0.0f));
+    CHECK(full.size() == prim.indexCount / 3);
+    CHECK(badEdges(full).empty());
+
+    u32 rootTriangles = 0;
+    for (u32 i = 0; i < prim.lodMeshletCount; ++i) {
+        if (model.meshletLods[prim.firstMeshlet + i].parentError == kLodRootError) {
+            rootTriangles += model.meshlets[prim.firstMeshlet + i].triangleCount;
+        }
+    }
+    CHECK(proxyTriangles(buildRayTracingProxy(model, 1e9f)).size() == rootTriangles);
+
+    usize previous = full.size();
+    for (f32 fraction : {0.001f, 0.005f, 0.02f, 0.1f}) {
+        CAPTURE(fraction);
+        const RayTracingProxy proxy = buildRayTracingProxy(model, fraction);
+        const std::vector<Triangle> cut = proxyTriangles(proxy);
+        CHECK(badEdges(cut).empty());
+        CHECK(area(cut) > area(full) * 0.9f);
+        CHECK(cut.size() <= previous);
+        CHECK(proxy.vertices.size() <= model.vertices.size());
+        previous = cut.size();
+    }
+}
