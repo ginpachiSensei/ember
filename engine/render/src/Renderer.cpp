@@ -1687,18 +1687,19 @@ void Renderer::render(CommandList& cmd, const RenderScene& scene)
     Impl* rp = &r;
     Device& device = r.device;
     const RenderSettings& settings = r.settings;
+    if (r.capturePending) {
+        // The copy recorded kFramesInFlight frames ago is complete once we're recording again; to keep
+        // this simple, wait for the GPU here (screenshots are rare).
+        // Before the stats are reset: it logs them.
+        device.waitIdle();
+        r.writeCapture();
+    }
     const u32 environmentBakes = r.stats.environmentBakes;
     r.stats = {};
     r.stats.environmentBakes = environmentBakes;
     r.frameMemory.beginFrame();
     r.graph.reset();
 
-    if (r.capturePending) {
-        // The copy recorded kFramesInFlight frames ago is complete once we're recording again; to keep
-        // this simple, wait for the GPU here (screenshots are rare).
-        device.waitIdle();
-        r.writeCapture();
-    }
     if (settings.shadowBiasConstant != r.builtShadowBiasConstant || settings.shadowBiasSlope != r.builtShadowBiasSlope) {
         r.createPipelines(); // depth bias is fixed pipeline state
     }

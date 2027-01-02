@@ -34,6 +34,7 @@ const char* assetStateName(AssetState state);
 
 // What became of one importFile() call.
 struct ImportResult {
+    u32 owner = 0;              // as given to importFile()
     std::filesystem::path file; // what was imported
     std::string source;         // its copy, relative to the content directory ("models/Duck/Duck.glb")
     Guid guid;                  // invalid if the import failed
@@ -75,9 +76,11 @@ public:
     // <content>/models/<name>/ and cooks it, on a worker thread. A file already in the content
     // directory is cooked where it is, and a model already imported with the same contents is
     // reused. Needs the cooker (AssetManagerDesc::cookerExe). False (and a log) if it can't start.
-    bool importFile(const std::filesystem::path& file);
-    // Imports finished since the last call, in the order they finished. Main thread.
-    std::vector<ImportResult> takeImports();
+    // owner: who gets the result. 0 is the app; kRemoteImports is the runtime's remote control.
+    static constexpr u32 kRemoteImports = 1;
+    bool importFile(const std::filesystem::path& file, u32 owner = 0);
+    // The owner's imports finished since the last call, in the order they finished. Main thread.
+    std::vector<ImportResult> takeImports(u32 owner = 0);
     u32 importsInFlight() const { return m_importsInFlight.pending.load(); }
 
 private:

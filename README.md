@@ -112,15 +112,14 @@ read it on their own (Claude Code does through `CLAUDE.md`).
 | `list_entities`, `get_entity`, `create_entity`, `update_entity`, `delete_entity` | reads and edits the running scene |
 | `describe_components`, `set_component`, `remove_component` | the same for components, including ones your game registers |
 | `live_screenshot`, `set_camera` | looks at the running scene from anywhere |
+| `gpu_stats`, `get_logs` | measures GPU time per pass, culling and memory; reads the app's log |
+| `import_model` | copies a glTF model into `content/` and cooks it |
 | `save_scene` | writes the running scene to `content/scenes/` |
 
 It needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`), which fetches Python and the
 server's dependencies. Claude Code finds the server through `.mcp.json` and asks before using it the
-first time. In other agents, add a stdio server with this command, run from the repo root:
-
-```
-uv run --script tools/mcp/ember_mcp.py
-```
+first time. **[docs/AI_AGENTS.md](docs/AI_AGENTS.md)** covers other agents, using it with your own game, and
+what to do when something doesn't work.
 
 To let an agent edit a scene you have open yourself, start the app with `--remote 47800` and ask the agent
 to connect to port 47800. Every program built on `ember::runtime` has this flag. It is off by default and only

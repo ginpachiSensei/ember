@@ -144,11 +144,13 @@ def engine_problems(output: str) -> str:
     return unique([line for line in output.splitlines() if re.search(r"\[(warn |error|FATAL)\]", line)], 20)
 
 
-def find_sandbox(config: str) -> Path:
-    exe = BUILD / "apps/sandbox" / config.capitalize() / "ember_sandbox.exe"
-    if not exe.is_file():
-        raise ToolError(f"{exe} doesn't exist: call build with config={config!r} first.")
-    return exe
+def find_program(config: str, program: str = "ember_sandbox") -> Path:
+    """The .exe of a CMake target under apps/."""
+    built = {path.stem: path for path in (BUILD / "apps").glob(f"*/{config.capitalize()}/*.exe")}
+    if program not in built:
+        raise ToolError(f"{program} isn't built: call build with config={config!r} first. "
+                        f"Built in {config}: {', '.join(sorted(built)) or 'nothing'}.")
+    return built[program]
 
 
 def find_scene(scene: str) -> Path:
@@ -249,7 +251,7 @@ async def screenshot(
     extra_args: more sandbox flags, e.g. ["--room"] or ["--no-taa", "--sun", "45,30"]
         (listed in README.md and engine/runtime/include/ember/runtime/EngineDesc.h).
     """
-    exe = find_sandbox(config)
+    exe = find_program(config)
     if not 1 <= frames <= 5000:
         raise ToolError("frames must be between 1 and 5000.")
 
@@ -399,10 +401,12 @@ def camera_param(position: list[float] | None, target: list[float] | None,
 
 @mcp.tool()
 async def launch(ctx: Context, scene: str | None = None, config: Config = "debug", visible: bool = False,
-                 extra_args: list[str] | None = None) -> str:
-    """Start the sandbox and keep it running, to look at and edit its scene live. Build first.
+                 program: str = "ember_sandbox", extra_args: list[str] | None = None) -> str:
+    """Start the sandbox, or a game, and keep it running, to look at and edit its scene live. Build first.
 
-    scene: a scene file, relative to the repo root; default: the sandbox's own scene.
+    scene: a scene file, relative to the repo root; default: the program's own scene.
+    program: the CMake target of an app under apps/. It must pass its arguments to runtime::parseEngineArgs,
+        and support --scene itself if you give a scene.
     visible: open a window, when the user wants to watch. It then stays open until stop or the user closes it.
         Off screen (the default), the app ends together with this server.
     extra_args: more sandbox flags, as for screenshot.
@@ -411,7 +415,7 @@ async def launch(ctx: Context, scene: str | None = None, config: Config = "debug
     async with busy:
         if app:
             raise ToolError("An app is already connected. Save the scene if needed and call stop first.")
-        command = [str(find_sandbox(config)), *(extra_args or []), "--remote", "0"]
+        command = [str(find_program(config, program)), *(extra_args or []), "--remote", "0"]
         if scene:
             command += ["--scene", str(find_scene(scene))]
         environment = dict(os.environ)
@@ -430,8 +434,8 @@ async def launch(ctx: Context, scene: str | None = None, config: Config = "debug
             start = time.monotonic()
             while not (match := re.search(r"Remote control on 127\.0\.0\.1:(\d+)\s", log_path.read_text("utf-8", "replace"))):
                 if process.returncode is not None or time.monotonic() - start > 180:
-                    raise ToolError(f"The sandbox didn't start:\n{tail(log_path.read_text('utf-8', 'replace'))}\nFull log: {log_path}")
-                await ctx.report_progress(time.monotonic() - start, message="starting the sandbox")
+                    raise ToolError(f"{program} didn't start, or doesn't support --remote:\n{tail(log_path.read_text('utf-8', 'replace'))}\nFull log: {log_path}")
+                await ctx.report_progress(time.monotonic() - start, message=f"starting {program}")
                 await asyncio.sleep(0.2)
             reader, writer = await open_port(int(match[1]))
             app = App(reader, writer, process, log_path)
@@ -501,6 +505,55 @@ async def live_screenshot(
     result = await live("screenshot", camera=camera_param(position, target, yaw, pitch),
                         view=VIEWS.index(view), frames=frames, ui=include_ui)
     return [report(result), Image(path=result["path"])]
+
+
+@mcp.tool()
+async def gpu_stats(
+    position: list[float] | None = None,
+    target: list[float] | None = None,
+    yaw: float | None = None,
+    pitch: float | None = None,
+    frames: int = 120,
+) -> str:
+    """Measure the running app: median frame time and GPU time per pass, draws and triangles after culling, memory.
+
+    For numbers worth comparing, launch with config="release" and extra_args ["--no-vsync", "--no-async-compute"]:
+    with vsync an idle GPU clocks down, and async passes overlap others and inflate their times.
+    Measure before and after a change from the same place; differences of a few percent are noise.
+
+    position, target, yaw, pitch: where to measure from, as in live_screenshot. Default: the app's own camera.
+    frames: how many frames to take the median of.
+    """
+    return report(await live("gpu_stats", camera=camera_param(position, target, yaw, pitch), frames=frames))
+
+
+@mcp.tool()
+async def import_model(ctx: Context, file: str) -> str:
+    """Copy a .glb or .gltf model (with its textures) into content/models/ and cook it, using the running app.
+
+    Returns its guid, for a MeshRenderer. It isn't placed in the scene: create an entity, then check
+    world_bounds with get_entity, because many models aren't made in meters. Large models take minutes.
+
+    file: an absolute path, or relative to the repo root.
+    """
+    path = (ROOT / file).resolve()
+    if not path.is_file():
+        raise ToolError(f"File not found: {path}")
+    task = asyncio.create_task(live("import_model", timeout=920, file=str(path)))
+    start = time.monotonic()
+    try:
+        while not (await asyncio.wait({task}, timeout=5))[0]:
+            await ctx.report_progress(time.monotonic() - start, message=f"importing {path.name}")
+    finally:
+        task.cancel()  # no effect once it's done
+    return report(task.result())
+
+
+@mcp.tool()
+async def get_logs(warnings_only: bool = False, limit: int = 100) -> str:
+    """The running app's latest log lines. It keeps its last 1000; the other live tools report new problems themselves."""
+    result = await live("log", warnings=warnings_only, limit=limit)
+    return "\n".join(result["lines"]) or "Nothing logged."
 
 
 @mcp.tool()
