@@ -524,7 +524,7 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         const char* views[] = {"Lit",       "Base color", "Normals",           "Roughness",
                                "Metallic",  "Occlusion",  "Shadow",            "Cascades",
                                "Ambient occlusion", "Lights per cluster", "Meshlets", "Triangles",
-                               "LOD levels", "Motion vectors", "Rasterizer"};
+                               "LOD levels", "Motion vectors", "Rasterizer", "GI"};
         int view = static_cast<int>(settings.debugView);
         if (ImGui::Combo("Debug view", &view, views, IM_ARRAYSIZE(views))) {
             settings.debugView = static_cast<render::DebugView>(view);
@@ -534,6 +534,13 @@ void drawRenderPanel(Sandbox& app, runtime::Engine& engine)
         ImGui::Checkbox("Bloom", &settings.bloom);
         if (settings.bloom) {
             ImGui::SliderFloat("Bloom strength", &settings.bloomStrength, 0.0f, 0.3f, "%.3f");
+        }
+        ImGui::Checkbox("Screen-space GI", &settings.ssgi);
+        ImGui::SetItemTooltip("Diffuse light bounced off what is on screen (last frame's image), instead of\n"
+                              "the environment's irradiance and SSAO. Needs TAA. See view 'GI'.");
+        if (settings.ssgi) {
+            ImGui::SliderFloat("GI ray length", &settings.ssgiRadius, 0.25f, 10.0f, "%.2f m");
+            ImGui::SliderFloat("GI thickness", &settings.ssgiThickness, 0.02f, 2.0f, "%.2f m");
         }
         ImGui::Checkbox("SSAO", &settings.ssao);
         if (settings.ssao) {

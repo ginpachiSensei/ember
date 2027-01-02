@@ -9,6 +9,7 @@
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <utility>
 
@@ -66,8 +67,39 @@ std::unique_ptr<Window> Window::create(const WindowDesc& desc)
         flags |= SDL_WINDOW_RESIZABLE;
     }
 
+    const bool placed = desc.display != WindowDesc::kAnyDisplay;
+    if (placed) {
+        flags |= SDL_WINDOW_HIDDEN; // shown once it is on its display
+        SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0"); // don't steal the focus
+    }
     SDL_Window* window = SDL_CreateWindow(desc.title.c_str(), static_cast<int>(desc.width),
                                           static_cast<int>(desc.height), flags);
+    if (window && placed) {
+        int count = 0;
+        SDL_DisplayID* displays = SDL_GetDisplays(&count);
+        if (displays && count > 0 && desc.display == WindowDesc::kOffscreen) {
+            int left = 0;
+            int top = 0;
+            for (int i = 0; i < count; ++i) {
+                SDL_Rect bounds;
+                if (SDL_GetDisplayBounds(displays[i], &bounds)) {
+                    left = std::min(left, bounds.x);
+                    top = std::min(top, bounds.y);
+                }
+            }
+            SDL_SetWindowPosition(window, left - static_cast<int>(desc.width) - 64, top);
+        } else if (displays && count > 0) {
+            int index = desc.display < 0 ? count + desc.display : desc.display;
+            if (index < 0 || index >= count) {
+                index = 0;
+            }
+            const SDL_DisplayID id = displays[index];
+            SDL_SetWindowPosition(window, static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(id)),
+                                  static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(id)));
+        }
+        SDL_free(displays);
+        SDL_ShowWindow(window);
+    }
     if (!window) {
         EMBER_LOG_ERROR("SDL_CreateWindow failed: {}", SDL_GetError());
         if (g_windowCount == 0) {

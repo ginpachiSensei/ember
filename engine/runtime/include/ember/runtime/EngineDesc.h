@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ember/core/Types.h"
+#include "ember/platform/Window.h"
 #include "ember/render/Renderer.h"
 
 #include <filesystem>
@@ -22,6 +23,9 @@ struct EngineDesc {
     std::string title = "Ember";
     u32 width = 1600;
     u32 height = 900;
+    // The display the window opens on (see platform::WindowDesc::display): --display <n>, or the
+    // EMBER_DISPLAY environment variable. Default: wherever the OS puts it.
+    i32 display = platform::WindowDesc::kAnyDisplay;
 
     // The app decides where its files are; the engine has no paths of its own.
     std::filesystem::path contentDir; // source assets, and fonts/ for the UI
@@ -59,7 +63,10 @@ struct EngineDesc {
 //   --no-sw-raster       no software rasterizer: the hardware draws every triangle
 //   --sw-raster-px <px>  software raster threshold: estimated triangle edge, in pixels (default 1)
 //   --no-async-compute   run light culling, shadow culling and SSAO on the graphics queue
-//   --no-taa             no temporal anti-aliasing (and no jitter)
+//   --display <n|off>    open the window on display n (-1 = the last) or off screen ("off"),
+//                        without taking the focus; also EMBER_DISPLAY=<n|off>
+//   --no-ssgi            no screen-space GI (diffuse ambient from the irradiance map and SSAO)
+//   --no-taa             no temporal anti-aliasing (and no jitter; also turns off screen-space GI)
 std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, EngineDesc& desc);
 
 } // namespace ember::runtime

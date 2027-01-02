@@ -48,6 +48,8 @@ struct Light {
 };
 static_assert(sizeof(Light) == 64);
 
+inline constexpr u32 kNoTexture = ~0u; // a bindless index that means "none" (NO_TEXTURE)
+
 struct FrameData {
     mat4 view;
     mat4 proj;
@@ -110,7 +112,7 @@ struct FrameData {
     u64 streamFrames;   // per global DAG group: the last streamFrame it was requested in
     u32 streamCapacity; // entries the request list holds
     u32 streamFrame;    // never 0, so cleared words never match
-    u32 pad1;
+    u32 giTexture;      // sampled index: screen-space GI, half resolution; kNoTexture: off
     u32 pad2;
 };
 static_assert(sizeof(FrameData) == 960); // 11 matrices + 16 rows of 16 bytes
@@ -366,6 +368,25 @@ struct SsaoPush {
     uvec2 size;
 };
 static_assert(sizeof(SsaoPush) == 40);
+
+// Screen-space GI (ssgi.slang).
+inline constexpr u32 kSsgiHistory = 1;
+struct SsgiPush {
+    u64 frame;
+    u32 viewDepth;
+    u32 depth;
+    u32 history;
+    u32 source;
+    u32 target;
+    u32 sampler;
+    f32 radius;
+    f32 thickness;
+    u32 flags;
+    u32 pad;
+    uvec2 size;     // half resolution
+    uvec2 fullSize;
+};
+static_assert(sizeof(SsgiPush) == 64);
 
 struct TaaPush {
     u64 frame;

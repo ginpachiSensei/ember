@@ -35,7 +35,8 @@ Engine::~Engine()
 bool Engine::init(const EngineDesc& desc)
 {
     m_desc = desc;
-    m_window = platform::Window::create({.title = desc.title, .width = desc.width, .height = desc.height});
+    m_window = platform::Window::create(
+        {.title = desc.title, .width = desc.width, .height = desc.height, .display = desc.display});
     if (!m_window) {
         return false;
     }
