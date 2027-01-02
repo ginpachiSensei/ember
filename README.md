@@ -80,3 +80,27 @@ allowed). The sandbox's `--orbit <seconds>` circles the camera around the scene,
 LOD tests. For stable numbers, add `--no-vsync` (an idle GPU
 clocks down) and `--no-async-compute` (overlapping passes inflate each other's times). Example:
 `ember_sandbox --stress 64 --no-vsync --no-async-compute --gpu-times --capture out.png --frames 1500`.
+
+## Working with AI agents
+
+[AGENTS.md](AGENTS.md) tells coding agents how the engine is built, laid out and verified. Most agents
+read it on their own (Claude Code does through `CLAUDE.md`).
+
+`tools/mcp/ember_mcp.py` is an [MCP](https://modelcontextprotocol.io) server that gives agents tools:
+
+| Tool | What it does |
+|---|---|
+| `build` | configures if needed, builds, and returns only the errors and warnings |
+| `run_tests` | runs the unit tests |
+| `screenshot` | renders a scene off screen from any camera or debug view and returns the image |
+| `list_assets` | lists cooked assets with their Guids, and scene files |
+
+It needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`), which fetches Python and the
+server's dependencies. Claude Code finds the server through `.mcp.json` and asks before using it the
+first time. In other agents, add a stdio server with this command, run from the repo root:
+
+```
+uv run --script tools/mcp/ember_mcp.py
+```
+
+Do the first build from a terminal: it compiles every dependency. Full logs and captures go to `build/agent/`.
