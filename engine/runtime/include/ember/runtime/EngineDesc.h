@@ -5,6 +5,7 @@
 #include "ember/render/Renderer.h"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,10 @@ struct EngineDesc {
     bool vsync = true;
     render::RenderSettings render; // the renderer's initial settings
     CaptureDesc capture;
+    // Lets programs on this machine inspect and change the running world over TCP, e.g. the MCP server
+    // in tools/mcp (see remote/Server.h). Unset: off. 0: any free port, written to the log.
+    std::optional<u16> remotePort;
+    bool remoteExit = false; // quit once the last remote client disconnects
     bool logGpuTimes = false; // log each pass's median GPU time at exit
 };
 
@@ -65,6 +70,8 @@ struct EngineDesc {
 //   --no-async-compute   run light culling, shadow culling and SSAO on the graphics queue
 //   --display <n|off>    open the window on display n (-1 = the last) or off screen ("off"),
 //                        without taking the focus; also EMBER_DISPLAY=<n|off>
+//   --remote <port>      accept remote control from this machine (0 = any free port; see the log)
+//   --remote-exit        quit when the remote control client disconnects
 //   --no-ssgi            no screen-space GI (diffuse ambient from the irradiance map and SSAO)
 //   --no-taa             no temporal anti-aliasing (and no jitter; also turns off screen-space GI)
 std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, EngineDesc& desc);

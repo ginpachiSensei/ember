@@ -7,7 +7,7 @@ non-trivial change; each large feature has a design document in `docs/design/`.
 ## Build, test, look
 
 The `ember` MCP server (`tools/mcp/ember_mcp.py`, set up in `.mcp.json`) has tools for all of this:
-`build`, `run_tests`, `screenshot`, `list_assets`. Without it, from the repo root:
+`build`, `run_tests`, `screenshot`, `list_assets`, and live scene editing (below). Without it, from the repo root:
 
 ```powershell
 cmake --preset windows                  # once; the first time builds all dependencies (slow)
@@ -36,7 +36,7 @@ Checking rendering changes:
 
 ## Where things go
 
-Modules, lowest first: `core`, `platform`, `rhi`, `debugui`, `asset`, `scene`, `render`, `runtime`, then `apps/`.
+Modules, lowest first: `core`, `remote`, `platform`, `rhi`, `debugui`, `asset`, `scene`, `render`, `runtime`, then `apps/`.
 A module depends only on modules below it.
 
 - `engine/<module>/include/ember/<module>/` public headers, `src/` implementation, `tests/` unit tests.
@@ -72,6 +72,11 @@ A module depends only on modules below it.
 - Meters, +Y up. Rotations are quaternions in x, y, z, w order. Lights shine along their -Z axis.
 - `MeshRenderer.model` is an asset's Guid, from the `.meta` file next to the source or `list_assets`.
 - Fields and defaults: `engine/scene/include/ember/scene/Components.h`.
+
+**Editing live** is easier than writing the file by hand: `launch` a sandbox, use `describe_components`,
+`list_entities`, `create_entity` and `set_component`, check with `live_screenshot`, then `save_scene` and `stop`.
+There is no undo, and unsaved edits are lost on `stop`. New methods go in `engine/runtime/src/RemoteScene.cpp`
+(only needs the scene; add a test) or `RemoteControl.cpp` (needs the engine), plus a tool in `tools/mcp/ember_mcp.py`.
 
 ## Traps
 

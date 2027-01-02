@@ -2,7 +2,11 @@
 
 #include "ember/core/Log.h"
 
+#include <algorithm>
+#include <cmath>
+#include <format>
 #include <fstream>
+#include <limits>
 
 namespace ember {
 
@@ -135,6 +139,90 @@ void deserialize(void* object, const TypeInfo& type, const Json& json)
             break;
         }
     }
+}
+
+namespace {
+
+bool isFloat(const Json& value)
+{
+    return value.is_number() && std::abs(value.get<f64>()) <= std::numeric_limits<f32>::max();
+}
+
+bool isVector(const Json& value, usize size)
+{
+    return value.is_array() && value.size() == size && std::all_of(value.begin(), value.end(), isFloat);
+}
+
+// What `value` should have been, or an empty string if it fits the field.
+std::string expectedValue(const FieldInfo& field, const Json& value)
+{
+    switch (field.kind) {
+    case FieldKind::Bool: return value.is_boolean() ? "" : "true or false";
+    case FieldKind::I32:
+        return value.is_number_integer() && value.get<f64>() >= std::numeric_limits<i32>::min() &&
+                       value.get<f64>() <= std::numeric_limits<i32>::max()
+                   ? ""
+                   : "a whole number";
+    case FieldKind::U32:
+        return value.is_number_integer() && value.get<f64>() >= 0.0 && value.get<f64>() <= std::numeric_limits<u32>::max()
+                   ? ""
+                   : "a whole number, 0 or more";
+    case FieldKind::F32: return isFloat(value) ? "" : "a number";
+    case FieldKind::Vec2: return isVector(value, 2) ? "" : "[x, y]";
+    case FieldKind::Vec3: return isVector(value, 3) ? "" : "[x, y, z]";
+    case FieldKind::Vec4: return isVector(value, 4) ? "" : "[x, y, z, w]";
+    case FieldKind::Quat: {
+        // Loading normalizes it, so it can't be zero.
+        vec4 v(0.0f);
+        if (isVector(value, 4)) {
+            vectorFromJson<4>(v, value);
+        }
+        const f32 length = glm::length(v);
+        return length > 1e-6f && length <= std::numeric_limits<f32>::max() ? "" : "a quaternion [x, y, z, w]";
+    }
+    case FieldKind::String: return value.is_string() ? "" : "a string";
+    case FieldKind::Guid: return value.is_string() && Guid::parse(value.get<std::string>()) ? "" : "a guid (32 hex digits)";
+    case FieldKind::Enum: {
+        std::string names;
+        for (const char* name : field.enumNames()) {
+            if (value.is_string() && value.get<std::string>() == name) {
+                return "";
+            }
+            names += (names.empty() ? "one of " : ", ") + std::string(name);
+        }
+        return names;
+    }
+    case FieldKind::Struct: return ""; // checked field by field
+    }
+    return "";
+}
+
+} // namespace
+
+std::string checkJson(const TypeInfo& type, const Json& json)
+{
+    if (!json.is_object()) {
+        return "expected an object: {field: value, ...}";
+    }
+    for (const auto& [key, value] : json.items()) {
+        const auto field = std::find_if(type.fields.begin(), type.fields.end(), [&](const FieldInfo& f) { return key == f.name; });
+        if (field == type.fields.end()) {
+            std::string names;
+            for (const FieldInfo& f : type.fields) {
+                names += (names.empty() ? "" : ", ") + std::string(f.name);
+            }
+            return std::format("no field '{}' (fields: {})", key, names);
+        }
+        if (const std::string expected = expectedValue(*field, value); !expected.empty()) {
+            return std::format("{} must be {}", key, expected);
+        }
+        if (field->kind == FieldKind::Struct) {
+            if (const std::string error = checkJson(field->nested(), value); !error.empty()) {
+                return std::format("{}: {}", key, error);
+            }
+        }
+    }
+    return {};
 }
 
 std::optional<Json> readJsonFile(const std::filesystem::path& path)

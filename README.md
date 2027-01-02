@@ -5,6 +5,7 @@ The long-term goal is to understand and implement the ideas behind UE5-class tec
 (GPU-driven rendering, virtualized geometry, dynamic GI, virtual shadow maps).
 
 ![A valley of photoscanned rocks and plants, rendered in real time by Ember](docs/images/valley.jpg)
+*Photoscanned valley: 36,000 draws and 23 million triangles in this frame, after culling and LOD.*
 
 | | |
 |---|---|
@@ -107,6 +108,11 @@ read it on their own (Claude Code does through `CLAUDE.md`).
 | `run_tests` | runs the unit tests |
 | `screenshot` | renders a scene off screen from any camera or debug view and returns the image |
 | `list_assets` | lists cooked assets with their Guids, and scene files |
+| `launch`, `connect`, `stop` | keeps a sandbox running for the live tools below |
+| `list_entities`, `get_entity`, `create_entity`, `update_entity`, `delete_entity` | reads and edits the running scene |
+| `describe_components`, `set_component`, `remove_component` | the same for components, including ones your game registers |
+| `live_screenshot`, `set_camera` | looks at the running scene from anywhere |
+| `save_scene` | writes the running scene to `content/scenes/` |
 
 It needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`), which fetches Python and the
 server's dependencies. Claude Code finds the server through `.mcp.json` and asks before using it the
@@ -115,5 +121,10 @@ first time. In other agents, add a stdio server with this command, run from the 
 ```
 uv run --script tools/mcp/ember_mcp.py
 ```
+
+To let an agent edit a scene you have open yourself, start the app with `--remote 47800` and ask the agent
+to connect to port 47800. Every program built on `ember::runtime` has this flag. It is off by default and only
+accepts connections from the same machine, but there is no password: while it is on, any program you
+run can change the scene.
 
 Do the first build from a terminal: it compiles every dependency. Full logs and captures go to `build/agent/`.

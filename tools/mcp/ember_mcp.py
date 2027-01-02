@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context, Image
@@ -43,7 +43,8 @@ mcp = MCPServer(
     "ember",
     instructions=(
         "Tools for the Ember game engine (C++20, Vulkan). Read AGENTS.md before changing engine code. "
-        "After a change: build, then run_tests, and for anything visible take a screenshot and look at it."
+        "After a code change: build, then run_tests, and for anything visible take a screenshot and look at it. "
+        "To work on a scene: launch, edit entities, look with live_screenshot, then save_scene and stop."
     ),
 )
 
@@ -139,6 +140,32 @@ def unique(lines: list[str], limit: int) -> str:
     return "\n".join(shown)
 
 
+def engine_problems(output: str) -> str:
+    return unique([line for line in output.splitlines() if re.search(r"\[(warn |error|FATAL)\]", line)], 20)
+
+
+def find_sandbox(config: str) -> Path:
+    exe = BUILD / "apps/sandbox" / config.capitalize() / "ember_sandbox.exe"
+    if not exe.is_file():
+        raise ToolError(f"{exe} doesn't exist: call build with config={config!r} first.")
+    return exe
+
+
+def find_scene(scene: str) -> Path:
+    """The sandbox quietly shows its built-in scene if this one doesn't load, so check it here."""
+    path = (ROOT / scene).resolve()
+    if not path.is_file():
+        raise ToolError(f"Scene file not found: {path}")
+    if path.suffix == ".json":
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except ValueError as error:
+            raise ToolError(f"{path} is not valid JSON: {error}")
+        if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
+            raise ToolError(f'{path} is not a scene file: it has no "entities" list.')
+    return path
+
+
 @mcp.tool()
 async def build(ctx: Context, config: Config = "debug", target: str | None = None) -> str:
     """Build the project (configures CMake first if needed) and cook changed assets.
@@ -151,6 +178,8 @@ async def build(ctx: Context, config: Config = "debug", target: str | None = Non
         raise ToolError(f"Not a CMake target name: {target!r}")
     cmake = find_cmake_tool("cmake")
     async with busy:
+        if app and app.running():
+            raise ToolError("The launched sandbox is running, so its .exe can't be replaced. Save the scene if needed and call stop.")
         if not (BUILD / "CMakeCache.txt").is_file():
             if not os.environ.get("VCPKG_ROOT"):
                 raise ToolError("VCPKG_ROOT is not set. Install vcpkg as described in README.md, then restart the agent.")
@@ -206,8 +235,9 @@ async def screenshot(
     include_ui: bool = False,
     extra_args: list[str] | None = None,
 ) -> list[str | Image]:
-    """Render the scene in the sandbox, off screen, and return the image plus any warnings and errors.
+    """Render a saved scene in a fresh sandbox, off screen, and return the image plus any warnings and errors.
 
+    For the scene you are editing live, use live_screenshot instead.
     Build first: this runs whatever was built last. Debug builds also report Vulkan validation errors.
 
     scene: a scene file, relative to the repo root (e.g. "content/scenes/sandbox.scene.json");
@@ -219,9 +249,7 @@ async def screenshot(
     extra_args: more sandbox flags, e.g. ["--room"] or ["--no-taa", "--sun", "45,30"]
         (listed in README.md and engine/runtime/include/ember/runtime/EngineDesc.h).
     """
-    exe = BUILD / "apps/sandbox" / config.capitalize() / "ember_sandbox.exe"
-    if not exe.is_file():
-        raise ToolError(f"{exe} doesn't exist: call build with config={config!r} first.")
+    exe = find_sandbox(config)
     if not 1 <= frames <= 5000:
         raise ToolError("frames must be between 1 and 5000.")
 
@@ -229,17 +257,7 @@ async def screenshot(
     image = OUTPUT / f"capture-{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}.png"
     command = [str(exe), *(extra_args or []), "--view", str(VIEWS.index(view)), "--frames", str(frames)]
     if scene:
-        scene_path = (ROOT / scene).resolve()
-        # The sandbox quietly shows its built-in scene if this one doesn't load, so check it here.
-        if not scene_path.is_file():
-            raise ToolError(f"Scene file not found: {scene_path}")
-        try:
-            data = json.loads(scene_path.read_text("utf-8"))
-        except ValueError as error:
-            raise ToolError(f"{scene_path} is not valid JSON: {error}")
-        if not isinstance(data, dict) or not isinstance(data.get("entities"), list):
-            raise ToolError(f'{scene_path} is not a scene file: it has no "entities" list.')
-        command += ["--scene", str(scene_path)]
+        command += ["--scene", str(find_scene(scene))]
     if camera is not None:
         if len(camera) != 5:
             raise ToolError("camera needs 5 numbers: x, y, z, yaw, pitch.")
@@ -252,7 +270,7 @@ async def screenshot(
         # Off screen: no window popping up over the user's work.
         code, output, log = await run(ctx, "sandbox", command, timeout=300, env={"EMBER_DISPLAY": "off"})
 
-    problems = unique([line for line in output.splitlines() if re.search(r"\[(warn |error|FATAL)\]", line)], 20)
+    problems = engine_problems(output)
     if code != 0 or not image.is_file():
         raise ToolError(f"The sandbox failed (exit code {code}, {'image saved' if image.is_file() else 'no image'}):\n"
                         f"{problems or tail(output)}\nFull log: {log}")
@@ -277,6 +295,297 @@ def list_assets(search: str | None = None) -> str:
         rows.append((relative, f"{'-' * 32}  {'Scene':<11}  content/{relative}"))
     matching = [text for source, text in rows if not search or search.lower() in source.lower()]
     return "\n".join(matching) or f"Nothing found ({len(rows)} assets and scenes in total)."
+
+
+# ---------------------------------------------------------------------------------------------
+# Live editing: a running app's control port (engine/remote/include/ember/remote/Server.h)
+# ---------------------------------------------------------------------------------------------
+
+class App:
+    """A connection to a running app, and its process if launch started it."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                 process: asyncio.subprocess.Process | None = None, log: Path | None = None):
+        self.reader, self.writer, self.process, self.log = reader, writer, process, log
+        self.lock = asyncio.Lock()
+        self.next_id = 0
+        self.log_read = 0
+
+    def running(self) -> bool:
+        return self.process is not None and self.process.returncode is None
+
+    def new_problems(self) -> str:
+        """Warnings and errors logged since the last call."""
+        if not self.log:
+            return ""
+        with self.log.open("rb") as file:
+            file.seek(self.log_read)
+            data = file.read()
+        data = data[:data.rfind(b"\n") + 1]  # leave a half-written line for next time
+        self.log_read += len(data)
+        return engine_problems(data.decode("utf-8", "replace"))
+
+    async def call(self, method: str, params: dict[str, Any], timeout: float = 200) -> Any:
+        async with self.lock:
+            self.next_id += 1
+            request = {"id": self.next_id, "method": method, "params": params}
+            try:
+                self.writer.write(json.dumps(request).encode() + b"\n")
+                await self.writer.drain()
+                async with asyncio.timeout(timeout):
+                    while True:
+                        line = await self.reader.readline()
+                        if not line:
+                            raise ConnectionError
+                        answer = json.loads(line)
+                        if answer["id"] == self.next_id:  # else: the answer to a call that was cancelled
+                            break
+            except TimeoutError:
+                raise ToolError(f"The app didn't answer {method} within {timeout:.0f} s.")
+            except ConnectionError:
+                await disconnect()
+                detail = f" Its log ends with:\n{tail(self.log.read_text('utf-8', 'replace'))}" if self.log else ""
+                raise ToolError(f"The app is gone: it quit or crashed. Unsaved edits are lost.{detail}")
+        if "error" in answer:
+            raise ToolError(answer["error"])
+        return answer["result"]
+
+
+app: App | None = None
+
+
+async def open_port(port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    return await asyncio.open_connection("127.0.0.1", port, limit=1 << 26)  # one answer is one line
+
+
+async def disconnect() -> None:
+    global app
+    if app:
+        app.writer.close()
+        app = None
+
+
+async def live(method: str, timeout: float = 200, **params: Any) -> Any:
+    """Calls the running app. Parameters that are None are left out."""
+    if not app:
+        raise ToolError("No app is running: call launch first (or connect, for one the user started).")
+    return await app.call(method, {key: value for key, value in params.items() if value is not None}, timeout)
+
+
+def tidy(value: Any) -> Any:
+    """The engine's 32-bit floats without their noise digits: 1.6 instead of 1.600000023841858."""
+    if isinstance(value, float):
+        return float(f"{value:.7g}")
+    if isinstance(value, list):
+        return [tidy(item) for item in value]
+    if isinstance(value, dict):
+        return {key: tidy(item) for key, item in value.items()}
+    return value
+
+
+def report(result: Any) -> str:
+    text = json.dumps(tidy(result), ensure_ascii=False)
+    problems = app.new_problems() if app else ""
+    return f"{text}\n\nNew in the app's log:\n{problems}" if problems else text
+
+
+def camera_param(position: list[float] | None, target: list[float] | None,
+                 yaw: float | None, pitch: float | None) -> dict[str, Any] | None:
+    if target is not None and (yaw is not None or pitch is not None):
+        raise ToolError("Give either target, or yaw and pitch.")
+    values = {"position": position, "target": target, "yaw": yaw, "pitch": pitch}
+    return {key: value for key, value in values.items() if value is not None} or None
+
+
+@mcp.tool()
+async def launch(ctx: Context, scene: str | None = None, config: Config = "debug", visible: bool = False,
+                 extra_args: list[str] | None = None) -> str:
+    """Start the sandbox and keep it running, to look at and edit its scene live. Build first.
+
+    scene: a scene file, relative to the repo root; default: the sandbox's own scene.
+    visible: open a window, when the user wants to watch. It then stays open until stop or the user closes it.
+        Off screen (the default), the app ends together with this server.
+    extra_args: more sandbox flags, as for screenshot.
+    """
+    global app
+    async with busy:
+        if app:
+            raise ToolError("An app is already connected. Save the scene if needed and call stop first.")
+        command = [str(find_sandbox(config)), *(extra_args or []), "--remote", "0"]
+        if scene:
+            command += ["--scene", str(find_scene(scene))]
+        environment = dict(os.environ)
+        if not visible:
+            environment["EMBER_DISPLAY"] = "off"
+            command.append("--remote-exit")
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        log_path = OUTPUT / f"live-{time.strftime('%Y%m%d-%H%M%S')}.log"
+        with log_path.open("wb") as log:
+            process = await asyncio.create_subprocess_exec(
+                *command, cwd=ROOT, env=environment,
+                stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=asyncio.subprocess.STDOUT,
+            )
+        connected = False
+        try:
+            start = time.monotonic()
+            while not (match := re.search(r"Remote control on 127\.0\.0\.1:(\d+)\s", log_path.read_text("utf-8", "replace"))):
+                if process.returncode is not None or time.monotonic() - start > 180:
+                    raise ToolError(f"The sandbox didn't start:\n{tail(log_path.read_text('utf-8', 'replace'))}\nFull log: {log_path}")
+                await ctx.report_progress(time.monotonic() - start, message="starting the sandbox")
+                await asyncio.sleep(0.2)
+            reader, writer = await open_port(int(match[1]))
+            app = App(reader, writer, process, log_path)
+            connected = True
+        finally:  # failed or cancelled: don't leave it running
+            if not connected:
+                await kill_tree(process)
+    return f"Running. Full log: {log_path}\n{report(await live('info'))}"
+
+
+@mcp.tool()
+async def connect(port: int) -> str:
+    """Connect to an Ember app that the user started with --remote <port>, to look at and edit its scene live."""
+    global app
+    async with busy:
+        if app:
+            raise ToolError("An app is already connected: call stop first.")
+        try:
+            reader, writer = await open_port(port)
+        except OSError as error:
+            raise ToolError(f"Nothing answers on port {port}: start the app with --remote {port}. ({error})")
+        app = App(reader, writer)
+    return report(await live("info", timeout=10))
+
+
+@mcp.tool()
+async def stop() -> str:
+    """End the app that launch started. Unsaved scene edits are lost: call save_scene first to keep them.
+
+    An app the user started (see connect) keeps running; this only disconnects from it.
+    """
+    async with busy:
+        if not app:
+            return "No app was running."
+        process = app.process
+        if not process:
+            await disconnect()
+            return "Disconnected. The app keeps running."
+        try:
+            await live("quit", timeout=10)
+            await disconnect()
+            await asyncio.wait_for(process.wait(), timeout=20)
+        except (ToolError, TimeoutError):
+            await disconnect()
+            await kill_tree(process)
+        return f"Stopped (exit code {process.returncode})."
+
+
+@mcp.tool()
+async def live_screenshot(
+    position: list[float] | None = None,
+    target: list[float] | None = None,
+    yaw: float | None = None,
+    pitch: float | None = None,
+    view: View = "lit",
+    frames: int = 30,
+    include_ui: bool = False,
+) -> list[str | Image]:
+    """Look at the running app's scene, with every edit so far. Waits for assets to load.
+
+    position, target: where to look from and at, [x, y, z] in meters (+Y up). Instead of target: yaw and
+        pitch in degrees (yaw 0 looks along -Z, positive turns left). Default: the app's own camera, which
+        never moves for a screenshot.
+    view: "lit" is the normal picture; the others are debug views.
+    frames: frames to render first. Raise it (200+) after moving lights, so global illumination settles.
+    """
+    result = await live("screenshot", camera=camera_param(position, target, yaw, pitch),
+                        view=VIEWS.index(view), frames=frames, ui=include_ui)
+    return [report(result), Image(path=result["path"])]
+
+
+@mcp.tool()
+async def set_camera(position: list[float] | None = None, target: list[float] | None = None,
+                     yaw: float | None = None, pitch: float | None = None) -> str:
+    """Move the running app's own camera, e.g. to show the user something. Parameters as in live_screenshot."""
+    return report(await live("set_camera", camera=camera_param(position, target, yaw, pitch) or {}))
+
+
+@mcp.tool()
+async def describe_components() -> str:
+    """Every component type the running app has, including the game's own: fields, types and defaults."""
+    return report(await live("describe_components"))
+
+
+@mcp.tool()
+async def list_entities(search: str | None = None, component: str | None = None, limit: int = 200, offset: int = 0) -> str:
+    """List the running scene's entities: id, name, parent, component names. Children follow their parent.
+
+    search: only names containing this text. component: only entities that have it, e.g. "PointLight".
+    """
+    return report(await live("list_entities", search=search, component=component, limit=limit, offset=offset))
+
+
+@mcp.tool()
+async def get_entity(id: str) -> str:
+    """One entity's components with all values, its children and, once its model is loaded, its world_bounds in meters."""
+    return report(await live("get_entity", id=id))
+
+
+@mcp.tool()
+async def create_entity(name: str, components: dict[str, dict[str, Any]] | None = None, parent: str | None = None) -> str:
+    """Add an entity to the running scene. Returns it, with its new id.
+
+    components: by name, each with the fields to set; the rest keep their defaults. For example
+        {"Transform": {"position": [0, 2, 0]}, "PointLight": {"color": [1, 0.5, 0.2], "intensity": 20}}
+        Rotations are quaternions [x, y, z, w]. MeshRenderer's model is a guid from list_assets.
+    parent: an entity id. The transform is then relative to that entity.
+    """
+    return report(await live("create_entity", name=name, components=components, parent=parent))
+
+
+@mcp.tool()
+async def set_component(id: str, component: str, values: dict[str, Any] | None = None) -> str:
+    """Change some fields of an entity's component in the running scene; adds the component if it's missing."""
+    return report(await live("set_component", id=id, component=component, values=values))
+
+
+@mcp.tool()
+async def remove_component(id: str, component: str) -> str:
+    """Remove a component from an entity in the running scene."""
+    return report(await live("remove_component", id=id, component=component))
+
+
+@mcp.tool()
+async def update_entity(id: str, name: str | None = None, parent: str | None = None, make_root: bool = False) -> str:
+    """Rename an entity or move it under another parent. It keeps its local transform, so it moves along with the new parent.
+
+    make_root: take it out from under its parent.
+    """
+    if parent and make_root:
+        raise ToolError("Give either parent or make_root.")
+    if not app:
+        raise ToolError("No app is running: call launch first.")
+    params: dict[str, Any] = {"id": id}
+    if name is not None:
+        params["name"] = name
+    if parent or make_root:
+        params["parent"] = parent  # null makes it a root, so this can't go through live()
+    return report(await app.call("update_entity", params))
+
+
+@mcp.tool()
+async def delete_entity(id: str) -> str:
+    """Delete an entity and all its children from the running scene. There is no undo."""
+    return report(await live("delete_entity", id=id))
+
+
+@mcp.tool()
+async def save_scene(name: str, overwrite: bool = False) -> str:
+    """Save the running scene to content/scenes/<name>.scene.json.
+
+    overwrite: replace an existing file. Ask the user first, unless you created it.
+    """
+    return report(await live("save_scene", name=name, overwrite=overwrite))
 
 
 if __name__ == "__main__":

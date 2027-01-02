@@ -41,6 +41,9 @@ public:
     // on the GPU. False while it is still loading or uploading, or if no entity uses it.
     bool modelBounds(const render::Renderer& renderer, const Guid& model, vec3& outMin, vec3& outMax) const;
 
+    // Whether the world knows this model: a built-in one, or one the scene already uses.
+    bool hasModel(const Guid& model) const { return m_models.contains(model); }
+
     // The node hierarchy, skins and animations of a model the scene uses, once it is on the GPU (an
     // empty rig for static models). Null while it is still loading.
     const asset::Rig* rig(const Guid& model) const;

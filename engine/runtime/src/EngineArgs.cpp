@@ -67,6 +67,15 @@ std::vector<std::string> parseEngineArgs(int argc, const char* const* argv, Engi
             desc.render.asyncCompute = false;
         } else if (arg == "--display" && hasValue) {
             desc.display = parseDisplay(argv[++i]);
+        } else if (arg == "--remote" && hasValue) {
+            const unsigned long port = std::stoul(argv[++i]);
+            if (port <= 65535) {
+                desc.remotePort = static_cast<u16>(port);
+            } else {
+                rest.insert(rest.end(), {arg, argv[i]}); // the app reports it
+            }
+        } else if (arg == "--remote-exit") {
+            desc.remoteExit = true;
         } else if (arg == "--no-ssgi") {
             desc.render.ssgi = false;
         } else if (arg == "--no-ddgi") {
